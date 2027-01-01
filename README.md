@@ -158,6 +158,8 @@ It speaks the same protocol as the original. A change that alters what goes over
 | Change | On the network |
 |---|---|
 | `message-types` encodes a body of any content type (`encode_content`), and keeps the body when it decodes a type it does not know | Same envelope as the original |
+| Conversations are kept in the store and loaded when a client opens (upstream's draft #409), and a client reopens without its registry | Nothing |
+| `create_direct_conversation_v2` makes a direct conversation that reports delivery. `create_direct_conversation` still makes the kind that every released version reads | Upstream's own DirectV2. No released version reads it, its development version does |
 
 ## License
 
