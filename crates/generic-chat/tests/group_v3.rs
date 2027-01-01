@@ -509,6 +509,8 @@ fn a_forked_member_hears_of_the_fork_and_rejoins() {
             _ => None,
         },
     );
+    // Until it hears Pax, the stayer sees one member on each branch, and may be on the losing one.
+    wait_for_message(stayer_events, b"after the fork");
     assert_eq!(
         stayer.conversation_status(&convo_id).unwrap(),
         ConvoStatus::Healthy
