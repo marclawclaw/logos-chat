@@ -160,6 +160,7 @@ It speaks the same protocol as the original. A change that alters what goes over
 | `message-types` encodes a body of any content type (`encode_content`), and keeps the body when it decodes a type it does not know | Same envelope as the original |
 | Conversations are kept in the store and loaded when a client opens (upstream's draft #409), and a client reopens without its registry | Nothing |
 | `create_direct_conversation_v2` makes a direct conversation that reports delivery. `create_direct_conversation` still makes the kind that every released version reads | Upstream's own DirectV2. No released version reads it, its development version does |
+| The client says what became of each message it sent (`MessageSent`, `MessageFailed`), and sends one again (`resend_message`) | The same bytes a second time. The original drops the copy |
 
 ## License
 

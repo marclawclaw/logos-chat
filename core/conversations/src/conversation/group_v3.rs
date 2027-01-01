@@ -702,6 +702,18 @@ where
         })
     }
 
+    fn resend_content(
+        &mut self,
+        cx: &mut ConvoContext<'_, S>,
+        message_id: &str,
+    ) -> Result<(), ChatError> {
+        self.transaction(cx, |convo, cx| {
+            convo.state.dispatch(&mut convo.data, |state, data| {
+                state.resend_content(data, cx, message_id)
+            })
+        })
+    }
+
     /// Unwrap Envelope -> SDS -> MlsDecrypt -> DecodeFrame
     #[instrument(name = "groupv3.handle_frame", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.data.convo_id), epoch = self.data.mls_group.epoch().as_u64()))]
     fn handle_payload(

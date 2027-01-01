@@ -58,4 +58,13 @@ impl<S: ExternalServices> StateOps<S> for IdleState {
     ) -> Result<StateUpdate<MessageId>, ChatError> {
         defaults::send_content(data, cx, content)
     }
+
+    fn resend_content(
+        &self,
+        data: &mut GroupV3ConvoData,
+        cx: &mut TxContext<'_, S>,
+        message_id: &str,
+    ) -> Result<StateUpdate<()>, ChatError> {
+        defaults::resend_content(data, cx, message_id)
+    }
 }

@@ -5,9 +5,10 @@ use std::thread::{self, JoinHandle};
 use components::{ThreadedWakeupService, WakeupEvent};
 use crossbeam_channel::{Receiver, Sender, select};
 use libchat::{
-    AuthService, ConversationId, ConvoMetadata, ConvoOutcome, ConvoStatus, Core, DeliveryAck,
-    DeliveryInfo, DeliveryService, GroupV2Config, InboxOutcome, KvStore, MessageId, MissingMessage,
-    Observation, ParticipantId, PayloadOutcome, PublishReceipt, RegistrationService,
+    AuthService, ChatError, ConversationId, ConvoMetadata, ConvoOutcome, ConvoStatus, Core,
+    DeliveryAck, DeliveryInfo, DeliveryService, GroupV2Config, InboxOutcome, KvStore, MessageId,
+    MissingMessage, Observation, ParticipantId, PayloadOutcome, PublishReceipt,
+    RegistrationService, SendReport, SendResult,
 };
 use logos_account::AccountAddr;
 use parking_lot::Mutex;
@@ -99,6 +100,8 @@ where
     shutdown: Option<Sender<()>>,
     worker: Option<JoinHandle<()>>,
     address: String,
+    /// For what a call on the caller's thread learns. The worker holds the other end's clone.
+    event_tx: Sender<Event>,
 }
 
 // -- GenericChatClient
@@ -160,6 +163,7 @@ where
 
         let worker = thread::spawn({
             let core = Arc::clone(&core);
+            let event_tx = event_tx.clone();
             move || {
                 worker_loop(
                     core,
@@ -178,6 +182,7 @@ where
                 shutdown: Some(shutdown_tx),
                 worker: Some(worker),
                 address,
+                event_tx,
             },
             event_rx,
         )
@@ -439,18 +444,46 @@ where
     /// and decoded from [`Event::MessageReceived`]. The client deliberately
     /// knows nothing about content types.
     ///
-    /// Returns the message's id, which later [`Event::MessageAcked`] events
-    /// carry — hold onto it to show which peers have the message, or to name
-    /// it as the target of a reply.
+    /// Returns the message's id, which later [`Event::MessageAcked`],
+    /// [`Event::MessageSent`] and [`Event::MessageFailed`] events carry — hold
+    /// onto it to show which peers have the message, or to name it as the
+    /// target of a reply. One of those events can come before this returns.
     pub fn send_message(
         &mut self,
         convo_id: &str,
         content: &[u8],
     ) -> Result<MessageId, ClientError> {
-        self.core
-            .lock()
-            .send_content(convo_id, content)
-            .map_err(Into::into)
+        self.reporting(|core| core.send_content(convo_id, content))
+    }
+
+    /// Sends a message this client already sent once more, typically on
+    /// [`Event::MessageFailed`]. The same bytes go out under the same id, so a
+    /// peer who has the message ignores the copy.
+    ///
+    /// Fails with [`ChatError::CannotResend`](libchat::ChatError) when that no
+    /// longer works: a peer acknowledged the message, the group's members or
+    /// details changed since, or it is no longer among the latest sent. The
+    /// content then needs a new message, which shows twice to whoever did get
+    /// the first. GroupV2 conversations don't support it.
+    pub fn resend_message(&mut self, convo_id: &str, message_id: &str) -> Result<(), ClientError> {
+        self.reporting(|core| core.resend_content(convo_id, message_id))
+    }
+
+    /// Runs `op`, then reports what the transport said at once of what it sent.
+    fn reporting<O>(
+        &self,
+        op: impl FnOnce(&mut ClientCore<T, R, A, S>) -> Result<O, ChatError>,
+    ) -> Result<O, ClientError> {
+        let (outcome, events) = {
+            let mut core = self.core.lock();
+            let outcome = op(&mut core);
+            (outcome, send_report_events(core.take_send_reports()))
+        };
+        for event in events {
+            // An application that dropped the receiver takes no events.
+            let _ = self.event_tx.send(event);
+        }
+        outcome.map_err(Into::into)
     }
 }
 
@@ -504,6 +537,7 @@ fn worker_loop<T, R, A, S: KvStore + 'static>(
                         }
                     };
                     events.extend(delivery_ack_events(core.take_acks()));
+                    events.extend(send_report_events(core.take_send_reports()));
                     events.extend(missing_events(core.take_missing_messages()));
                     events
                 };
@@ -519,11 +553,17 @@ fn worker_loop<T, R, A, S: KvStore + 'static>(
                     delivery_reports = crossbeam_channel::never();
                     continue;
                 };
-                if let Err(e) = core
-                    .lock()
-                    .handle_delivery_report(&receipt, delivery_info.as_ref())
-                {
-                    tracing::warn!("delivery report failed: {e:?}");
+                let events = {
+                    let mut core = core.lock();
+                    if let Err(e) = core.handle_delivery_report(&receipt, delivery_info.as_ref()) {
+                        tracing::warn!("delivery report failed: {e:?}");
+                    }
+                    send_report_events(core.take_send_reports())
+                };
+                for event in events {
+                    if event_tx.send(event).is_err() {
+                        return; // application dropped the receiver
+                    }
                 }
             }
             recv(wakeup_events) -> msg => {
@@ -541,6 +581,7 @@ fn worker_loop<T, R, A, S: KvStore + 'static>(
                         }
                     };
                     events.extend(delivery_ack_events(core.take_acks()));
+                    events.extend(send_report_events(core.take_send_reports()));
                     events.extend(missing_events(core.take_missing_messages()));
                     events
                 };
@@ -578,6 +619,29 @@ fn delivery_ack_events(acks: Vec<DeliveryAck>) -> Vec<Event> {
             convo_id: Arc::from(a.conversation_id),
             message_id: a.message_id,
             acked_by: a.acked_by,
+        })
+        .collect()
+}
+
+/// Map what became of each message handed to the transport onto [`Event::MessageSent`] and
+/// [`Event::MessageFailed`].
+fn send_report_events(reports: Vec<SendReport>) -> Vec<Event> {
+    reports
+        .into_iter()
+        .map(|report| {
+            let convo_id = Arc::from(report.convo_id);
+            let message_id = report.message_id;
+            match report.result {
+                SendResult::Sent => Event::MessageSent {
+                    convo_id,
+                    message_id,
+                },
+                SendResult::Failed(reason) => Event::MessageFailed {
+                    convo_id,
+                    message_id,
+                    reason,
+                },
+            }
         })
         .collect()
 }

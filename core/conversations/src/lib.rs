@@ -34,7 +34,7 @@ pub use inbox_v2::{InboxV2Frame, InviteType};
 pub use kv::{KvTransaction, ScopedKvStore};
 pub use outcomes::{
     Content, ConversationClass, ConvoOutcome, DebugEvent, IgnoreReason, InboxOutcome, LossReason,
-    NewConversation, Observation, PayloadOutcome, SdsDependency,
+    NewConversation, Observation, PayloadOutcome, SdsDependency, SendReport, SendResult,
 };
 pub use service_context::ExternalServices;
 pub use service_traits::{

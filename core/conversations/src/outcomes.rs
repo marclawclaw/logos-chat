@@ -41,6 +41,22 @@ pub enum Observation {
     Rejoined,
 }
 
+/// What became of handing one of our messages to the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendReport {
+    pub convo_id: ConversationId,
+    pub message_id: MessageId,
+    pub result: SendResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendResult {
+    /// The delivery service took it. Says nothing of who has it.
+    Sent,
+    /// The delivery service gave up on it. Holds the service's reason, if it gave one.
+    Failed(Option<String>),
+}
+
 #[derive(Debug, Clone)]
 pub struct ConvoOutcome {
     pub convo_id: ConversationId,

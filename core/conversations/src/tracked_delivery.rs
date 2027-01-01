@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::DeliveryService;
+use crate::conversation::{ConversationId, MessageId};
+use crate::outcomes::{SendReport, SendResult};
 use crate::types::{AddressedEnvelope, DeliveryMsgId, PublishReceipt, PublishedId};
 
 /// A Wrapper for a DeliveryService which keeps the delivery tracking state
@@ -12,13 +14,41 @@ pub struct TrackedDelivery<T: DeliveryService> {
     inner: T,
     pending: HashMap<PublishReceipt, TrackedMessage>,
     subscribed: BTreeSet<String>,
+    /// What became of each send since the last [`Self::take_reports`].
+    reports: Vec<SendReport>,
+}
+
+/// Which results of a publish the app hears about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reported {
+    /// None: the app doesn't know the message, such as a commit.
+    Never,
+    /// A success only: the app already heard what became of the first try.
+    Success,
+    Always,
 }
 
 /// The message a payload carries, kept until the service reports the payload's id.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TrackedMessage {
     pub convo_id: String,
     pub message_id: String,
+    pub reported: Reported,
+}
+
+impl TrackedMessage {
+    fn into_report(self, result: SendResult) -> Option<SendReport> {
+        let is_reported = match self.reported {
+            Reported::Never => false,
+            Reported::Success => result == SendResult::Sent,
+            Reported::Always => true,
+        };
+        is_reported.then_some(SendReport {
+            convo_id: self.convo_id,
+            message_id: self.message_id,
+            result,
+        })
+    }
 }
 
 impl<T: DeliveryService> TrackedDelivery<T> {
@@ -27,6 +57,7 @@ impl<T: DeliveryService> TrackedDelivery<T> {
             inner,
             pending: HashMap::new(),
             subscribed: BTreeSet::new(),
+            reports: Vec::new(),
         }
     }
 
@@ -39,21 +70,20 @@ impl<T: DeliveryService> TrackedDelivery<T> {
         &mut self.inner
     }
 
-    /// Publishes `envelope`, which carries `message_id` in `convo_id`, and returns the payload's
-    /// id if the service knows it. A receipt keeps the message for [`Self::take_tracked`].
+    /// Publishes `envelope`, which carries `message`, and returns the payload's id if the service
+    /// knows it. A receipt keeps the message for [`Self::settle`]. An error is the caller's to
+    /// return or to [report](Self::report_failed).
     pub fn publish_tracked(
         &mut self,
         envelope: AddressedEnvelope,
-        convo_id: &str,
-        message_id: &str,
+        message: TrackedMessage,
     ) -> Result<Option<DeliveryMsgId>, T::Error> {
         Ok(match self.inner.publish(envelope)? {
-            PublishedId::Known(delivery_msg_id) => Some(delivery_msg_id),
+            PublishedId::Known(delivery_msg_id) => {
+                self.reports.extend(message.into_report(SendResult::Sent));
+                Some(delivery_msg_id)
+            }
             PublishedId::Pending(receipt) => {
-                let message = TrackedMessage {
-                    convo_id: convo_id.into(),
-                    message_id: message_id.into(),
-                };
                 self.pending.insert(receipt, message);
                 None
             }
@@ -61,9 +91,33 @@ impl<T: DeliveryService> TrackedDelivery<T> {
         })
     }
 
-    /// The message published under `receipt`, for the service's first report under it only.
-    pub fn take_tracked(&mut self, receipt: &PublishReceipt) -> Option<TrackedMessage> {
-        self.pending.remove(receipt)
+    /// Reports a message whose publish failed at once.
+    pub fn report_failed(&mut self, message: TrackedMessage, reason: String) {
+        self.reports
+            .extend(message.into_report(SendResult::Failed(Some(reason))));
+    }
+
+    /// Takes the service's first report under `receipt`, and returns the conversation and the id
+    /// of the message published under it.
+    pub fn settle(
+        &mut self,
+        receipt: &PublishReceipt,
+        is_sent: bool,
+    ) -> Option<(ConversationId, MessageId)> {
+        let message = self.pending.remove(receipt)?;
+        let named = (message.convo_id.clone(), message.message_id.clone());
+        let result = if is_sent {
+            SendResult::Sent
+        } else {
+            SendResult::Failed(None)
+        };
+        self.reports.extend(message.into_report(result));
+        Some(named)
+    }
+
+    /// What became of each send since the last call.
+    pub fn take_reports(&mut self) -> Vec<SendReport> {
+        std::mem::take(&mut self.reports)
     }
 }
 
@@ -125,6 +179,22 @@ mod tests {
         }
     }
 
+    fn m1(reported: Reported) -> TrackedMessage {
+        TrackedMessage {
+            convo_id: "convo".into(),
+            message_id: "m1".into(),
+            reported,
+        }
+    }
+
+    fn report(result: SendResult) -> SendReport {
+        SendReport {
+            convo_id: "convo".into(),
+            message_id: "m1".into(),
+            result,
+        }
+    }
+
     #[test]
     fn a_receipt_names_its_message_for_one_report() {
         let receipt = PublishReceipt::from(b"r1".to_vec());
@@ -132,20 +202,18 @@ mod tests {
             next: PublishedId::Pending(receipt.clone()),
         });
 
-        let id = delivery.publish_tracked(envelope(), "convo", "m1").unwrap();
+        let id = delivery
+            .publish_tracked(envelope(), m1(Reported::Always))
+            .unwrap();
 
         assert_eq!(id, None);
-        let message = delivery
-            .take_tracked(&receipt)
-            .expect("m1 under its receipt");
+        assert_eq!(delivery.take_reports(), [], "nothing is known yet");
         assert_eq!(
-            (message.convo_id.as_str(), message.message_id.as_str()),
-            ("convo", "m1")
+            delivery.settle(&receipt, true),
+            Some(("convo".into(), "m1".into()))
         );
-        assert!(
-            delivery.take_tracked(&receipt).is_none(),
-            "a repeated report"
-        );
+        assert_eq!(delivery.settle(&receipt, false), None, "a repeated report");
+        assert_eq!(delivery.take_reports(), [report(SendResult::Sent)]);
     }
 
     #[test]
@@ -156,9 +224,31 @@ mod tests {
         });
 
         assert_eq!(
-            delivery.publish_tracked(envelope(), "convo", "m1").unwrap(),
+            delivery
+                .publish_tracked(envelope(), m1(Reported::Always))
+                .unwrap(),
             Some(id)
         );
         assert!(delivery.pending.is_empty());
+        assert_eq!(delivery.take_reports(), [report(SendResult::Sent)]);
+    }
+
+    /// A message the service gave up on is reported, unless the app heard of its first try or
+    /// never knew of it.
+    #[test]
+    fn a_failure_is_reported_for_the_first_try_only() {
+        let receipt = PublishReceipt::from(b"r1".to_vec());
+        let mut delivery = TrackedDelivery::new(Returns {
+            next: PublishedId::Pending(receipt.clone()),
+        });
+        let mut fail = |reported| {
+            delivery.publish_tracked(envelope(), m1(reported)).unwrap();
+            delivery.settle(&receipt, false);
+            delivery.take_reports()
+        };
+
+        assert_eq!(fail(Reported::Always), [report(SendResult::Failed(None))]);
+        assert_eq!(fail(Reported::Success), []);
+        assert_eq!(fail(Reported::Never), []);
     }
 }

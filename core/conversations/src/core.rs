@@ -11,7 +11,7 @@ use crate::kv::KvTransaction;
 use crate::service_context::{ConvoContext, ExternalServices, ServiceContext};
 use crate::service_traits::AuthService;
 use crate::storage::Namespace;
-use crate::tracked_delivery::{TrackedDelivery, TrackedMessage};
+use crate::tracked_delivery::TrackedDelivery;
 use crate::types::{ConvoMetadata, DebugData};
 use crate::{
     Clock, DeliveryInfo, DeliveryService, GroupV2Config, IdentityProvider, KvStore, Observation,
@@ -21,7 +21,7 @@ use crate::{
     conversation::{Convo, ConvoBase, Debuggable, GroupConvo, Typed, mls_trace::record},
     errors::ChatError,
     inbox_v2::{InboxV2, Joined, MlsIdentityProvider},
-    outcomes::{ConversationClass, ConvoOutcome, InboxOutcome, PayloadOutcome},
+    outcomes::{ConversationClass, ConvoOutcome, InboxOutcome, PayloadOutcome, SendReport},
     proto::{EnvelopeV1, Message},
 };
 use conversation_list::ConversationList;
@@ -531,6 +531,23 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         self.with_convo(convo_id, |convo, cx| convo.send_content(cx, content))
     }
 
+    /// Publishes a message of ours again, the same bytes under the same id, so a member who already
+    /// has it ignores the copy.
+    ///
+    /// Fails with [`ChatError::CannotResend`] when that can't work any more: a member has
+    /// acknowledged the message, the group changed since it was sent (its members can no longer
+    /// read the old bytes), or too many were sent after it. Its content then needs a new message,
+    /// which shows twice to whoever did get the first.
+    pub fn resend_content(&mut self, convo_id: &str, message_id: &str) -> Result<(), ChatError> {
+        self.with_convo(convo_id, |convo, cx| convo.resend_content(cx, message_id))
+    }
+
+    /// What became of each message handed to the delivery service since the last call. A service
+    /// that never says leaves nothing here.
+    pub fn take_send_reports(&mut self) -> Vec<SendReport> {
+        self.services.ds.take_reports()
+    }
+
     // Decode bytes and send to protocol for processing.
     #[instrument(name = "core.handle_frame", skip_all, fields(user_id = %self.services.mls_identity.display_name()))]
     pub fn handle_payload(
@@ -641,17 +658,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     /// Hands what the delivery service reported under the `receipt` its `publish` returned to the
     /// conversation that published the payload: the payload's id, or `None` once the service gave
     /// up on it. A receipt no conversation waits on is ignored, so a service can report every
-    /// payload, and more than once.
+    /// payload, and more than once. What it means for the app is in [`Self::take_send_reports`].
     pub fn handle_delivery_report(
         &mut self,
         receipt: &PublishReceipt,
         info: Option<&DeliveryInfo>,
     ) -> Result<(), ChatError> {
-        let Some(TrackedMessage {
-            convo_id,
-            message_id,
-        }) = self.services.ds.take_tracked(receipt)
-        else {
+        let Some((convo_id, message_id)) = self.services.ds.settle(receipt, info.is_some()) else {
             return Ok(());
         };
         let Some(info) = info else {
@@ -981,6 +994,17 @@ impl<S: ExternalServices> Convo<S> for ConvoTypeOwned<S> {
         match self {
             ConvoTypeOwned::Group(group_convo) => group_convo.send_content(cx, content),
             ConvoTypeOwned::Direct(convo) => convo.send_content(cx, content),
+        }
+    }
+
+    fn resend_content(
+        &mut self,
+        cx: &mut ConvoContext<'_, S>,
+        message_id: &str,
+    ) -> Result<(), ChatError> {
+        match self {
+            ConvoTypeOwned::Group(group_convo) => group_convo.resend_content(cx, message_id),
+            ConvoTypeOwned::Direct(convo) => convo.resend_content(cx, message_id),
         }
     }
 

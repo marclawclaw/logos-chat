@@ -67,6 +67,19 @@ pub(super) trait StateOps<S: ExternalServices>: StateMeta {
             state: self.name(),
         })
     }
+
+    fn resend_content(
+        &self,
+        data: &mut GroupV3ConvoData,
+        _cx: &mut TxContext<'_, S>,
+        _message_id: &str,
+    ) -> Result<StateUpdate<()>, ChatError> {
+        Err(ChatError::NotAllowedInState {
+            convo_id: data.convo_id.clone(),
+            op: "resend_content",
+            state: self.name(),
+        })
+    }
 }
 
 /// What the state machine itself needs from a state.

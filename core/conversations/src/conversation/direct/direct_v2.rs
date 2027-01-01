@@ -88,6 +88,14 @@ where
         self.inner_group.send_content(cx, content)
     }
 
+    fn resend_content(
+        &mut self,
+        cx: &mut ConvoContext<'_, S>,
+        message_id: &str,
+    ) -> Result<(), ChatError> {
+        self.inner_group.resend_content(cx, message_id)
+    }
+
     fn handle_payload(
         &mut self,
         cx: &mut ConvoContext<'_, S>,

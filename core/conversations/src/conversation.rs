@@ -83,6 +83,18 @@ pub(crate) trait Convo<S: ExternalServices>:
 
     // Defaults below: a conversation overrides only what it uses.
 
+    /// Publishes a message of ours again, unchanged.
+    fn resend_content(
+        &mut self,
+        _cx: &mut ConvoContext<'_, S>,
+        _message_id: &str,
+    ) -> Result<(), ChatError> {
+        Err(ChatError::UnsupportedFunction(
+            self.id().into(),
+            "Resend".into(),
+        ))
+    }
+
     /// Ids this conversation also receives payloads under, each with the tag its payloads are
     /// handed back with. Not conversations of their own.
     fn additional_convo_ids(&self) -> Vec<(ConversationId, PayloadTag)> {

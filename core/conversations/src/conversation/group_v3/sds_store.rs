@@ -17,6 +17,7 @@ use crate::ChatError;
 use crate::kv::ScopedKvStore;
 
 use super::payloads::{EncryptedSdsMessage, decode_header, encode_header};
+use super::sds_channel::SentMessage;
 use super::sds_fs::{ReliabilityKeys, StoredKeys};
 
 const LOG_PREFIX: &str = "sds/log/";
@@ -164,30 +165,64 @@ pub(super) fn load_keys(kv: ScopedKvStore<'_>) -> Result<ReliabilityKeys, ChatEr
     Ok(decode::<StoredKeys>(&bytes)?.into())
 }
 
-/// Writes our messages SDS may still resend, each as it first travelled.
+/// A sent message, read back from either form it was stored in.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredSent {
+    Message {
+        message: Vec<u8>,
+        epoch: Option<u64>,
+        is_content: bool,
+        given_up_ms: Option<u64>,
+    },
+    /// Stored before the rest was kept.
+    Bytes(Vec<u8>),
+}
+
+/// Writes our messages that may still be sent again, each as it first travelled.
 pub(super) fn store_sent(
     kv: ScopedKvStore<'_>,
-    sent: &HashMap<String, EncryptedSdsMessage>,
+    sent: &HashMap<String, SentMessage>,
 ) -> Result<(), ChatError> {
-    let stored: BTreeMap<&str, Vec<u8>> = sent
+    let stored: BTreeMap<&str, StoredSent> = sent
         .iter()
-        .map(|(message_id, message)| (message_id.as_str(), message.encode_to_vec()))
+        .map(|(message_id, sent)| {
+            let stored = StoredSent::Message {
+                message: sent.message.encode_to_vec(),
+                epoch: sent.epoch,
+                is_content: sent.is_content,
+                given_up_ms: sent.given_up_ms,
+            };
+            (message_id.as_str(), stored)
+        })
         .collect();
     Ok(kv.put(SENT_KEY, &encode(&stored)?)?)
 }
 
 /// What `store_sent` last wrote into `kv`.
-pub(super) fn load_sent(
-    kv: ScopedKvStore<'_>,
-) -> Result<HashMap<String, EncryptedSdsMessage>, ChatError> {
+pub(super) fn load_sent(kv: ScopedKvStore<'_>) -> Result<HashMap<String, SentMessage>, ChatError> {
     let bytes = kv
         .get(SENT_KEY)?
         .ok_or_else(|| ChatError::NoConvo("no sent sds messages in the group's scope".into()))?;
-    decode::<BTreeMap<String, Vec<u8>>>(&bytes)?
+    decode::<BTreeMap<String, StoredSent>>(&bytes)?
         .into_iter()
-        .map(|(message_id, message)| {
-            let message = EncryptedSdsMessage::decode(message.as_slice())?;
-            Ok((message_id, message))
+        .map(|(message_id, stored)| {
+            let (message, epoch, is_content, given_up_ms) = match stored {
+                StoredSent::Message {
+                    message,
+                    epoch,
+                    is_content,
+                    given_up_ms,
+                } => (message, epoch, is_content, given_up_ms),
+                StoredSent::Bytes(message) => (message, None, false, None),
+            };
+            let sent = SentMessage {
+                message: EncryptedSdsMessage::decode(message.as_slice())?,
+                epoch,
+                is_content,
+                given_up_ms,
+            };
+            Ok((message_id, sent))
         })
         .collect()
 }
@@ -461,7 +496,13 @@ mod tests {
         let keys = ReliabilityKeys::for_test(3, 2..=7);
         let record = channel("raya").send(message("sent"), 0).unwrap();
         let message = EncryptedSdsMessage::encrypt(record.clone(), &keys).unwrap();
-        let sent = HashMap::from([("sent".to_owned(), message)]);
+        let sent = SentMessage {
+            message: message.clone(),
+            epoch: Some(3),
+            is_content: true,
+            given_up_ms: Some(7),
+        };
+        let sent = HashMap::from([("sent".to_owned(), sent)]);
 
         store_keys(kv, &keys).unwrap();
         store_sent(kv, &sent).unwrap();
@@ -477,6 +518,23 @@ mod tests {
         let ours = EncryptedSdsMessage::encrypt(record.clone(), &loaded).unwrap();
         let at_stored_epoch = ReliabilityKeys::for_test(3, 3..=3);
         assert_eq!(ours.decrypt(&at_stored_epoch).unwrap(), record);
+    }
+
+    /// A store from before a sent message kept its epoch and its kind.
+    #[test]
+    fn a_sent_message_stored_as_bytes_still_loads() {
+        let store_ = MemStore::new();
+        let tx = KvTransaction::begin(&store_).unwrap();
+        let kv = tx.scope(GROUP, "convo");
+        let record = channel("raya").send(message("sent"), 0).unwrap();
+        let keys = ReliabilityKeys::for_test(3, 3..=3);
+        let message = EncryptedSdsMessage::encrypt(record, &keys).unwrap();
+        let old = BTreeMap::from([("sent", message.encode_to_vec())]);
+        kv.put(SENT_KEY, &encode(&old).unwrap()).unwrap();
+
+        let sent = load_sent(kv).unwrap();
+        assert_eq!(sent["sent"].message, message);
+        assert_eq!(sent["sent"].epoch, None);
     }
 
     #[test]

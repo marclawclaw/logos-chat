@@ -48,6 +48,22 @@ pub enum Event {
         message_id: String,
         acked_by: SignerKey,
     },
+    /// The network took a message this client sent. Says nothing of who has it. Only a transport
+    /// that learns this reports it, and it comes again when the message goes out again.
+    MessageSent {
+        convo_id: Arc<str>,
+        message_id: String,
+    },
+    /// The transport gave up on a message this client sent. Try again with
+    /// [`ChatClient::resend_message`](crate::ChatClient::resend_message). A GroupV3 or DirectV2
+    /// conversation also tries again by itself for a while: a [`Self::MessageSent`] or
+    /// [`Self::MessageDelivered`] may still follow.
+    MessageFailed {
+        convo_id: Arc<str>,
+        message_id: String,
+        /// The transport's reason, if it gave one.
+        reason: Option<String>,
+    },
     /// At least one other signer has received a message this client sent.
     MessageDelivered {
         convo_id: Arc<str>,
