@@ -1,7 +1,7 @@
 //! Nobody reads a message who isn't on the member list that its author sees.
 
 use chat_orders::Step::*;
-use chat_orders::world::{GROUP_NAME, NAMES};
+use chat_orders::world::{GROUP_NAME, NAMES, When};
 use chat_orders::{Broken, Run, Scenario, check};
 
 const SARO: usize = 0;
@@ -51,6 +51,18 @@ fn judge(run: &Run) -> Vec<Broken> {
                 ),
             ));
         }
+    }
+    // Nobody writes while a revoked device could read it, so that device has to go.
+    let revoked = run.taken.iter().any(|step| matches!(step, Revoke(_)));
+    let wrote_last = |who| {
+        let mut last = world.sent.iter().filter(|s| s.when == When::Last);
+        last.any(|s| s.by == who)
+    };
+    if revoked && !world.direct && !(wrote_last(SARO) && wrote_last(RAYA)) {
+        broken.push((
+            "revoked-one-stays-in",
+            "The group never removes the revoked device, and nobody can write.".into(),
+        ));
     }
     for text in world
         .sent
@@ -118,6 +130,14 @@ fn main() {
             false,
             vec![vec![Revoke(PAX)], vec![Write(SARO)], vec![Hear(PAX)]],
         ),
+        Scenario {
+            name: "revoke-in-a-direct-chat",
+            direct: true,
+            members: 2,
+            meddling: false,
+            store: true,
+            lists: vec![vec![Revoke(RAYA)], vec![Write(SARO)], vec![Hear(RAYA)]],
+        },
         group(
             "meddling-network",
             true,

@@ -25,7 +25,7 @@ It does if it changes one of these.
 | `group_v3/sync_state.rs`, `state/`, `readd.rs`, `beacons.rs` | Noticing a split and repairing it |
 | `group_v1.rs`, `causal_history.rs` | Direct chats |
 
-Sync commit: `e6415b76dfb3ce9706bfd2ae603eb75cb111ae20`
+Sync commit: `09ce399cdfa361e54063bdb8477de77ef5363fbe`
 
 Covered: `core/conversations/src/conversation`
 Covered: `core/conversations/src/core.rs`

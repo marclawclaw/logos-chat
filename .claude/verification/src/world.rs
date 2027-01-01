@@ -211,6 +211,8 @@ pub struct World {
     received: HashMap<(Who, usize), u64>,
     /// The network hands each member every payload garbled, then as it was, then again.
     pub meddling: bool,
+    /// A chat between two, whose members never change.
+    pub direct: bool,
 }
 
 impl World {
@@ -270,6 +272,7 @@ impl World {
             delivered: vec![HashSet::new(); NAMES.len()],
             received: HashMap::new(),
             meddling: scenario.meddling,
+            direct: scenario.direct,
         };
         let others: Vec<ParticipantId> = (1..members).map(|w| NAMES[w].as_bytes().into()).collect();
         let saro = &mut world.members[0].core;

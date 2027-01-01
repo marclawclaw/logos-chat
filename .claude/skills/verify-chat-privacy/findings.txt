@@ -1,4 +1,1 @@
 # Scenario, broken rule, number of the finding in SKILL.md.
-remove-while-another-adds           removal-undone    1
-removed-one-answers-with-a-change   removal-undone    1
-revoke                              read-by-unlisted  2

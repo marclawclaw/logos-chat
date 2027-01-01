@@ -20,13 +20,14 @@ It does if it changes one of these.
 |---|---|
 | `group_v3/state/defaults.rs`, `group_v3.rs`: `stage_add`, `new_from_welcome`, `held_group_to_replace` | Add, remove, join |
 | `group_v3/commits.rs`, `finality.rs`, `debug_data.rs`: `reported` | Which of several changes wins, and when. The losers are dropped |
+| `group_v3/removals.rs`; `core.rs`: `refuse_revoked_members` | Removing again after a lost removal, and dealing with revoked devices |
 | `group_v3/handlers.rs`, `group_v1.rs`: `handle_payload` | Decrypting, and who the author is |
 | `group_v3/sds_fs.rs`, `sds_channel.rs` | Encrypting headers |
 | `group_v3/readd.rs`, `sealed.rs`, `beacons.rs` | Taking a member back in |
 | `core.rs`: `group_signers`; `identity.rs`: `require_valid`; `mls_utils.rs`: `validate_keypackage` | The member list, and who may be on it |
 | `inbox_v2.rs` | Invitations |
 
-Sync commit: `e6415b76dfb3ce9706bfd2ae603eb75cb111ae20`
+Sync commit: `09ce399cdfa361e54063bdb8477de77ef5363fbe`
 
 Covered: `core/conversations/src/conversation`
 Covered: `core/conversations/src/core.rs`
@@ -38,7 +39,7 @@ Covered: `core/conversations/src/inbox_v2`
 
 ```sh
 .claude/skills/verify-chat-privacy/check.sh                            # about 25 seconds on 4 cores
-.claude/skills/verify-chat-privacy/check.sh remove-while-another-adds  # one scenario, with the steps of its known findings
+.claude/skills/verify-chat-privacy/check.sh remove-while-another-adds  # one scenario
 .claude/skills/verify-chat-privacy/check.sh self-test                  # about a minute, after changing the check
 ```
 
@@ -49,7 +50,7 @@ The first run also compiles the dependencies, which takes about 3 minutes. It ne
 | 0 | The rules hold, apart from the known findings | If it also says `CHANGED`, go on with "When the code changed" |
 | 1 | `BROKEN`: a rule is broken in a new way | "Is it a real bug?" |
 | 2 | The check itself failed, or no longer catches mistakes | Repair it |
-| 3 | `GONE`: a known finding no longer happens | "When a finding is fixed" |
+| 3 | `GONE`: a known finding no longer happens | "If a finding has to stay for a while" |
 
 ## Is it a real bug?
 
@@ -74,14 +75,17 @@ The check always runs the code as it is, so its result holds for the change. Wha
 
 ## Known findings
 
-Both happen in the code at the sync commit, and are not fixed.
+None. Two were fixed at the sync commit, in `group_v3/removals.rs` and in `core.rs`: `refuse_revoked_members`. A removal could be dropped for another change made in the same two minutes, and a revoked device read on while missing from the member list.
 
-1. **A removal can be undone without a word** (`removal-undone`). Saro removes Pax. Within the next two minutes somebody else makes a change too, such as adding Mira. Only one of the two takes effect, the one with the lower fingerprint, and `drop_expired_deferred_commits` drops the other. If that is the removal, Pax stays and reads on. Saro's call had returned `Ok`, and no event says that it came to nothing. Pax gets the removal two minutes before it takes effect, and can answer it with a change of their own. The check shows that this works by luck. A modified client could probably make it work every time, by trying changes until one has a low fingerprint; that is reasoning, not tested.
-2. **A revoked device reads on, and the list no longer shows it** (`read-by-unlisted`). `group_signers` leaves out members that fail auth, but nothing removes them from the group. So after somebody revokes a stolen laptop, it vanishes from the others' member lists and still decrypts all they write.
+What is left of them, and isn't checked:
 
-### When a finding is fixed
+- Somebody with a modified app may keep a removal from ever winning, by answering each one with a change that has a lower fingerprint. To stop that, removals must win over other changes. Every member has to follow the same rule, so it would change the protocol.
+- A removal that lost is sent again only by the member who asked for it, so it waits while their app is closed.
+- `group_signers` also leaves out members that the account service calls `Invalid`, or can't decide about. People can still write to those.
 
-Take its lines out of `findings.txt` and out of this list. From then on the check fails if it comes back.
+### If a finding has to stay for a while
+
+Add it here with a number, and its scenario, rule and number to `findings.txt`. Ask the user first. Take both out once it is fixed.
 
 ## What it covers
 
@@ -92,7 +96,7 @@ Every order of the steps in these scenarios, in groups of three (GroupV3) that a
 | `remove` | One is removed, and asks to be taken back. The others write |
 | `add` | One joins and must not read what was written before |
 | `remove-while-another-adds`, `removed-one-answers-with-a-change` | Two changes at once |
-| `revoke` | A device is revoked |
+| `revoke`, `revoke-in-a-direct-chat` | A device is revoked. Nobody can write to it, and a group removes it |
 | `meddling-network`, `direct` | The network garbles and repeats every payload |
 
 After its steps, everyone is online until all is calm, and writes again. Which of two changes at once wins is chance, so those orders run several times. `check.sh self-test` makes the mistakes in `faults.tsv` in a copy of the code and expects each to be caught.
