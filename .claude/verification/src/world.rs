@@ -419,6 +419,11 @@ impl World {
         core.group_remove_participants(&self.convo, &whom).is_ok()
     }
 
+    /// Whether the app took it.
+    pub fn leave(&mut self, who: Who) -> bool {
+        self.members[who].core.group_leave(&self.convo).is_ok()
+    }
+
     /// The account owner withdraws this device, as for a stolen one.
     pub fn revoke(&mut self, who: Who) {
         self.accounts.0.lock().unwrap()[who].2 = true;

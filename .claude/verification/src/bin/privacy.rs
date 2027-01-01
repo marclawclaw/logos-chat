@@ -52,6 +52,20 @@ fn judge(run: &Run) -> Vec<Broken> {
             ));
         }
     }
+    for step in &run.taken {
+        let Leave(whom) = *step else { continue };
+        for by in (0..NAMES.len()).filter(|&by| by != whom && world.in_chat(by)) {
+            if world.listed(by).contains(&whom) {
+                broken.push((
+                    "leaver-stays-in",
+                    format!(
+                        "{} left, and {} still writes to them.",
+                        NAMES[whom], NAMES[by]
+                    ),
+                ));
+            }
+        }
+    }
     // Nobody writes while a revoked device could read it, so that device has to go.
     let revoked = run.taken.iter().any(|step| matches!(step, Revoke(_)));
     let wrote_last = |who| {
@@ -123,6 +137,15 @@ fn main() {
                 vec![Remove(SARO, PAX), Hear(PAX), Add(PAX, MIRA)],
                 vec![Hear(SARO), Wait(SARO)],
                 vec![Hear(RAYA), Wait(RAYA)],
+            ],
+        ),
+        group(
+            "leave-while-another-adds",
+            false,
+            vec![
+                vec![Leave(PAX), Hear(SARO), Wait(SARO)],
+                vec![Add(RAYA, MIRA), Wait(RAYA)],
+                vec![Hear(RAYA)],
             ],
         ),
         group(

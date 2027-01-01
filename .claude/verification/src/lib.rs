@@ -19,6 +19,7 @@ pub enum Step {
     Write(Who),
     Add(Who, Who),
     Remove(Who, Who),
+    Leave(Who),
     Revoke(Who),
     /// Asks to be taken back in.
     Repair(Who),
@@ -37,6 +38,7 @@ impl fmt::Display for Step {
             Step::Write(w) => write!(f, "{} writes a message.", n(w)),
             Step::Add(by, w) => write!(f, "{} adds {}.", n(by), n(w)),
             Step::Remove(by, w) => write!(f, "{} removes {}.", n(by), n(w)),
+            Step::Leave(w) => write!(f, "{} leaves.", n(w)),
             Step::Revoke(w) => write!(f, "{}'s account revokes this device.", n(w)),
             Step::Repair(w) => write!(f, "{}'s app asks the group to take them back in.", n(w)),
             Step::Hear(w) => write!(f, "{} receives what was sent so far.", n(w)),
@@ -103,6 +105,7 @@ fn run(scenario: &Scenario, order: &[Step]) -> Run {
                 ok.then(|| removed.push((by, w)));
                 ok
             }
+            Step::Leave(w) => world.leave(w),
             Step::Revoke(w) => {
                 world.revoke(w);
                 true

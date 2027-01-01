@@ -6,3 +6,4 @@ the member list leaves out a fourth member	add	read-by-unlisted	core/conversatio
 a removal that lost is not sent again	remove-while-another-adds	removal-undone	core/conversations/src/conversation/group_v3/state/defaults.rs	/data.want_removed(signers);/d
 nobody removes a revoked device	revoke	revoked-one-stays-in	core/conversations/src/conversation/group_v3/removals.rs	s/== AuthStatus::Revoked/== AuthStatus::Invalid/
 people can write to a revoked device	revoke-in-a-direct-chat	read-by-unlisted	core/conversations/src/core.rs	s/== AuthStatus::Revoked/== AuthStatus::Unknown/
+nobody removes a member who left	leave-while-another-adds	leaver-stays-in	core/conversations/src/conversation/group_v3/leave.rs	s/^        if self\.leaves\.is_empty() {/        if true {/
