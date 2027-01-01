@@ -2,13 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use openmls::group::MlsGroup;
-use sds::{Channel, Config, Event, LossReason, SDSRecord, StartPoint};
+use sds::{Channel, Config, Event, LossReason, PendingSend, SDSRecord, StartPoint};
 use tracing::{debug, warn};
 
 use crate::conversation::ConversationId;
 use crate::errors::SendError;
 use crate::kv::ScopedKvStore;
 use crate::service_context::ServiceContext;
+use crate::tracked_delivery::{Reported, TrackedMessage};
 use crate::{
     ChatError, DeliveryInfo, DeliveryMsgId, DeliveryService as _, ExternalServices,
     IdentityProvider as _, Observation,
@@ -41,10 +42,25 @@ pub(super) struct SdsChannel {
     start: Option<StartPoint>,
     convo_id: ConversationId,
     keys: ReliabilityKeys,
-    /// Each of our messages SDS may still resend, as first sent, so a resend keeps the key of the
-    /// epoch it was sent in. Dropped once SDS reports it acknowledged or given up.
-    sent: HashMap<String, EncryptedSdsMessage>,
+    /// Each of our messages that may still be sent again, by SDS or by the app. Dropped once SDS
+    /// reports it acknowledged, or once the epoch it was sent in ends after SDS gave up on it.
+    sent: HashMap<String, SentMessage>,
 }
+
+/// A message as first sent, so a resend keeps the key of the epoch it was sent in.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SentMessage {
+    pub(super) message: EncryptedSdsMessage,
+    /// The epoch its members can read it in. `None` if it was stored before this was kept.
+    pub(super) epoch: Option<u64>,
+    /// Whether the app knows it, as it does content and not a commit.
+    pub(super) is_content: bool,
+    /// When SDS stopped resending it, no one having acknowledged it.
+    pub(super) given_up_ms: Option<u64>,
+}
+
+/// Messages kept after SDS gave up on them, for the app to send again.
+const MAX_GIVEN_UP: usize = 64;
 
 /// What a receive or a tick changed, for GroupV3 to act on.
 #[derive(Default)]
@@ -128,12 +144,14 @@ impl SdsChannel {
         sds_store::store_sent(kv, &self.sent)
     }
 
-    /// Moves the reliability keys to `group`'s epoch. Call once per merged commit.
+    /// Moves the reliability keys to `group`'s epoch, whose members no longer read what was sent
+    /// before. Call once per merged commit.
     pub(super) fn advance_keys<S: ExternalServices>(
         &mut self,
         cx: &ServiceContext<S>,
         group: &MlsGroup,
     ) {
+        self.sent.retain(|_, sent| sent.given_up_ms.is_none());
         if let Err(e) = self.keys.advance(group, &cx.crypto) {
             warn!(convo = %self.convo_id, error = %e, "failed to advance the sds reliability keys");
         }
@@ -155,6 +173,8 @@ impl SdsChannel {
         &mut self,
         cx: &ServiceContext<S>,
         packet: GroupV3Packet,
+        epoch: u64,
+        is_content: bool,
     ) -> Result<(StartPoint, Outgoing), SendError> {
         let record = self
             .channel
@@ -167,8 +187,91 @@ impl SdsChannel {
         let message_id = record.header.message_id.clone();
         let message = EncryptedSdsMessage::encrypt(record, &self.keys)
             .map_err(|e| SendError::EncryptHeader(e.to_string()))?;
-        self.sent.insert(message_id.clone(), message.clone());
-        Ok((start, Outgoing::Logged(message_id, message)))
+        self.sent.insert(
+            message_id.clone(),
+            SentMessage {
+                message: message.clone(),
+                epoch: Some(epoch),
+                is_content,
+                given_up_ms: None,
+            },
+        );
+        let reported = if is_content {
+            Reported::Always
+        } else {
+            Reported::Never
+        };
+        Ok((start, Outgoing::Logged(message_id, message, reported)))
+    }
+
+    /// The content we sent in `epoch` under `message_id`, to publish again. SDS, if it had given
+    /// up on it, resends it again until someone acknowledges it.
+    pub(super) fn resend<S: ExternalServices>(
+        &mut self,
+        cx: &ServiceContext<S>,
+        message_id: &str,
+        epoch: u64,
+    ) -> Result<Outgoing, ChatError> {
+        let sent = self
+            .sent
+            .get_mut(message_id)
+            .filter(|sent| sent.is_content && sent.epoch == Some(epoch))
+            .ok_or_else(|| ChatError::CannotResend(message_id.to_owned()))?;
+        let message = sent.message.clone();
+        if sent.given_up_ms.take().is_some() {
+            let record = message
+                .clone()
+                .decrypt(&self.keys)
+                .map_err(ChatError::generic)?;
+            self.track_again(cx, record)?;
+        }
+        Ok(Outgoing::Logged(
+            message_id.to_owned(),
+            message,
+            Reported::Always,
+        ))
+    }
+
+    /// Has SDS resend `record`, which it gave up on. SDS takes one back only with its whole state.
+    fn track_again<S: ExternalServices>(
+        &mut self,
+        cx: &ServiceContext<S>,
+        record: SDSRecord,
+    ) -> Result<(), ChatError> {
+        let mut state = self.channel.state();
+        state.pending_sends.push(PendingSend {
+            message_id: record.header.message_id.clone(),
+            record,
+            last_sent_ms: now_ms(cx),
+            resend_count: 0,
+            bloom_ackers: HashSet::new(),
+        });
+        let log = std::mem::take(self.channel.storage_mut());
+        let config = Self::config(cx, &self.convo_id, self.start.clone());
+        self.channel = Channel::restore(config, log, state).map_err(ChatError::generic)?;
+        Ok(())
+    }
+
+    /// Keeps a message SDS gave up on for the app to send again, and drops the oldest over
+    /// [`MAX_GIVEN_UP`].
+    fn give_up(&mut self, message_id: &str, now_ms: u64) {
+        match self.sent.get_mut(message_id) {
+            Some(sent) if sent.is_content => sent.given_up_ms = Some(now_ms),
+            _ => {
+                self.sent.remove(message_id);
+                return;
+            }
+        }
+        let given_up = || {
+            self.sent
+                .iter()
+                .filter_map(|(id, sent)| sent.given_up_ms.map(|at| (at, id)))
+        };
+        if given_up().count() > MAX_GIVEN_UP
+            && let Some(oldest) = given_up().min().map(|(_, id)| id.clone())
+        {
+            self.sent.remove(&oldest);
+        }
     }
 
     /// Processes an inbout message with SDS.
@@ -368,7 +471,7 @@ impl SdsChannel {
                     observations.push(debug_events::sds_lost(message_id, reason))
                 }
                 Event::SendFailed { message_id } => {
-                    self.sent.remove(&message_id);
+                    self.give_up(&message_id, now_ms(cx));
                     observations.push(debug_events::sds_send_failed(message_id))
                 }
             }
@@ -412,11 +515,16 @@ impl SdsChannel {
     /// A record SDS sends again, exactly as first sent.
     fn as_first_sent(&self, record: SDSRecord) -> Option<Outgoing> {
         let message_id = record.header.message_id;
-        let Some(message) = self.sent.get(&message_id).cloned() else {
+        let Some(sent) = self.sent.get(&message_id) else {
             warn!(convo = %self.convo_id, %message_id, "no sent copy kept to send again");
             return None;
         };
-        Some(Outgoing::Logged(message_id, message))
+        let reported = if sent.is_content {
+            Reported::Success
+        } else {
+            Reported::Never
+        };
+        Some(Outgoing::Logged(message_id, sent.message.clone(), reported))
     }
 
     /// Publishes a message SDS logged, and gives it the id the delivery service returned as its
@@ -427,12 +535,21 @@ impl SdsChannel {
         cx: &mut ServiceContext<S>,
         message_id: &str,
         message: EncryptedSdsMessage,
+        reported: Reported,
     ) -> Result<(), SendError> {
         let env = message.into_envelope(self.convo_id.clone());
-        let published = cx
-            .ds
-            .publish_tracked(env, &self.convo_id, message_id)
-            .map_err(|e| SendError::Delivery(e.to_string()))?;
+        let tracked = TrackedMessage {
+            convo_id: self.convo_id.clone(),
+            message_id: message_id.to_owned(),
+            reported,
+        };
+        let published = match cx.ds.publish_tracked(env, tracked.clone()) {
+            Ok(published) => published,
+            Err(e) => {
+                cx.ds.report_failed(tracked, e.to_string());
+                return Err(SendError::Delivery(e.to_string()));
+            }
+        };
 
         let Some(delivery_msg_id) = published else {
             return Ok(());

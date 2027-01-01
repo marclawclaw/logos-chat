@@ -1,6 +1,8 @@
 use openmls::{
-    extensions::{Extension, Extensions, UnknownExtension},
-    group::{GroupId, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig},
+    extensions::{
+        Extension, ExtensionType, Extensions, RequiredCapabilitiesExtension, UnknownExtension,
+    },
+    group::{GroupContext, GroupId, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig},
     prelude::SenderRatchetConfiguration,
 };
 use openmls_traits::random::OpenMlsRand;
@@ -38,21 +40,52 @@ pub(crate) fn pending_signers(group: &MlsGroup) -> Result<Vec<crate::Signer>, su
     Ok(signers?)
 }
 
-pub(crate) fn can_send(group: &MlsGroup) -> bool {
-    group.is_active()
+pub(crate) fn metadata(group: &MlsGroup) -> Option<crate::ConvoMetadata> {
+    info(group).map(Into::into)
 }
 
-pub(crate) fn metadata(group: &MlsGroup) -> Option<crate::ConvoMetadata> {
-    let res = group.extensions().iter().find_map(|ext| {
+/// The group's name, description and roles.
+pub(crate) fn info(group: &MlsGroup) -> Option<ConvoMetaInfo> {
+    info_in(group.extensions())
+}
+
+pub(crate) fn info_in(extensions: &Extensions<GroupContext>) -> Option<ConvoMetaInfo> {
+    extensions.iter().find_map(|ext| {
         if let Extension::Unknown(ext_type, UnknownExtension(bytes)) = ext
             && *ext_type == GROUP_METADATA_EXTENSION_TYPE
         {
             return ConvoMetaInfo::from_extension_bytes(bytes).ok();
         };
         None
-    });
+    })
+}
 
-    res.map(Into::into)
+/// The group's extensions with `info` in place of what they hold of it. MLS takes an extension of
+/// our own in a change only if the same change requires every leaf to list it, which each does.
+pub(crate) fn extensions_with_info(
+    group: &MlsGroup,
+    info: &ConvoMetaInfo,
+) -> Result<Extensions<GroupContext>, ChatError> {
+    let mut extensions = group.extensions().clone();
+    extensions
+        .add_or_replace(info_extension(info))
+        .map_err(ChatError::generic)?;
+    let required = [ExtensionType::Unknown(GROUP_METADATA_EXTENSION_TYPE)];
+    if extensions.required_capabilities().is_none() {
+        extensions
+            .add(Extension::RequiredCapabilities(
+                RequiredCapabilitiesExtension::new(&required, &[], &[]),
+            ))
+            .map_err(ChatError::generic)?;
+    }
+    Ok(extensions)
+}
+
+fn info_extension(info: &ConvoMetaInfo) -> Extension {
+    Extension::Unknown(
+        GROUP_METADATA_EXTENSION_TYPE,
+        UnknownExtension(info.to_extension_bytes()),
+    )
 }
 
 // A message stays readable until one this many newer from its sender is
@@ -65,14 +98,9 @@ const OUT_OF_ORDER_TOLERANCE: u32 = 32;
 /// told to. Each one kept is an epoch that a stolen device gives away.
 pub const MAX_PAST_EPOCHS: usize = 5;
 
-pub fn group_create_config(name: &str, desc: &str) -> MlsGroupCreateConfig {
-    let meta = ConvoMetaInfo::new(name, desc);
-
-    let extensions = Extensions::from_vec(vec![Extension::Unknown(
-        GROUP_METADATA_EXTENSION_TYPE,
-        UnknownExtension(meta.to_extension_bytes()),
-    )])
-    .expect("compile time validated");
+pub fn group_create_config(info: &ConvoMetaInfo) -> MlsGroupCreateConfig {
+    let extensions =
+        Extensions::from_vec(vec![info_extension(info)]).expect("compile time validated");
 
     MlsGroupCreateConfig::builder()
         .ciphersuite(crate::inbox_v2::CIPHER_SUITE)
@@ -117,13 +145,12 @@ pub fn group_id_for(convo_id: &str) -> Result<GroupId, ChatError> {
 /// Creates the MLS group the conversation's id names, its state in `cx.kv`.
 pub fn create_group<S: ExternalServices>(
     cx: &mut TxContext<'_, S>,
-    name: &str,
-    desc: &str,
+    info: &ConvoMetaInfo,
 ) -> Result<MlsGroup, ChatError> {
     MlsGroup::new_with_group_id(
         &cx.mls(),
         &cx.services.mls_identity,
-        &group_create_config(name, desc),
+        &group_create_config(info),
         group_id_for(cx.convo_id())?,
         cx.services.mls_identity.get_credential(),
     )
@@ -137,7 +164,7 @@ mod tests {
     #[test]
     fn creator_and_joiner_configs_match() {
         assert_eq!(
-            group_create_config("", "").join_config(),
+            group_create_config(&ConvoMetaInfo::new("", "")).join_config(),
             &group_join_config()
         );
     }

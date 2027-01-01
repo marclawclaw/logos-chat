@@ -270,6 +270,50 @@ fn a_lost_message_arrives_by_the_id_its_sender_learned_after_the_send() {
     assert_eq!(wait_for_message(&raya_events, b"m2"), saro_addr);
 }
 
+/// The network takes Saro's first message and refuses his second. He hears both, each under its
+/// id, sends the refused one again, and Raya reads it.
+#[test]
+fn a_sender_hears_what_the_network_did_with_each_message() {
+    let bus = MessageBus::default();
+    let reg = EphemeralRegistry::new();
+    let auth = AcceptAllAuth::default();
+
+    let transport = LateIdDelivery::new(InProcessDelivery::new(bus.clone()));
+    let refuses = transport.refuses.clone();
+    let (mut saro, saro_events, _) = create_test_client_on(transport, reg.clone(), &auth);
+    let (_raya, raya_events, raya_addr) = create_test_client(bus, reg, &auth);
+    let convo_id = saro
+        .create_group_conversation(&[&raya_addr], GroupMetadata::new("", ""))
+        .expect("saro create group");
+    wait_for_group_started(&raya_events, "raya ConversationStarted");
+    let wait_for_sent = |id: &str| {
+        wait_for_event(&saro_events, "MessageSent", Duration::from_secs(10), |e| {
+            matches!(e, Event::MessageSent { message_id, .. } if message_id == id).then_some(())
+        })
+    };
+
+    let taken = saro.send_message(&convo_id, b"taken").unwrap();
+    wait_for_sent(&taken);
+
+    refuses.store(true, Ordering::SeqCst);
+    let refused = saro.send_message(&convo_id, b"refused").unwrap();
+    let failed = wait_for_event(
+        &saro_events,
+        "MessageFailed",
+        Duration::from_secs(10),
+        |e| match e {
+            Event::MessageFailed { message_id, .. } => Some(message_id.clone()),
+            _ => None,
+        },
+    );
+    assert_eq!(failed, refused);
+
+    refuses.store(false, Ordering::SeqCst);
+    saro.resend_message(&convo_id, &refused).unwrap();
+    wait_for_sent(&refused);
+    wait_for_message(&raya_events, b"refused");
+}
+
 /// Poll `done` until it holds, or panic after a timeout.
 fn wait_until(label: &str, done: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -282,13 +326,16 @@ fn wait_until(label: &str, done: impl Fn() -> bool) {
 }
 
 /// [`InProcessDelivery`] as a delivery node behaves: `publish` returns a receipt, and the id
-/// follows under it on the report stream. Keeps every id in the order published.
+/// follows under it on the report stream. Keeps every id in the order published. While `refuses`
+/// is set nothing is published, and the report says so.
 #[derive(Debug)]
 struct LateIdDelivery {
     inner: InProcessDelivery,
     reports_tx: Sender<DeliveryReport>,
     reports_rx: Option<Receiver<DeliveryReport>>,
     published: Arc<Mutex<Vec<DeliveryMsgId>>>,
+    refuses: Arc<AtomicBool>,
+    refused: usize,
 }
 
 impl LateIdDelivery {
@@ -299,6 +346,8 @@ impl LateIdDelivery {
             reports_tx,
             reports_rx: Some(reports_rx),
             published: Arc::default(),
+            refuses: Arc::default(),
+            refused: 0,
         }
     }
 }
@@ -307,6 +356,18 @@ impl DeliveryService for LateIdDelivery {
     type Error = Infallible;
 
     fn publish(&mut self, envelope: AddressedEnvelope) -> Result<PublishedId, Infallible> {
+        if self.refuses.load(Ordering::SeqCst) {
+            self.refused += 1;
+            let receipt = PublishReceipt::from(format!("refused-{}", self.refused).into_bytes());
+            let report = DeliveryReport {
+                receipt: receipt.clone(),
+                delivery_info: None,
+            };
+            self.reports_tx
+                .send(report)
+                .expect("the stream outlives the transport");
+            return Ok(PublishedId::Pending(receipt));
+        }
         let PublishedId::Known(delivery_msg_id) = self.inner.publish(envelope)? else {
             unreachable!("the bus names every message");
         };

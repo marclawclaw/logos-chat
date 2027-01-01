@@ -396,3 +396,23 @@ fn a_lost_message_is_sent_again_after_a_restart() {
     harness.restart(SARO);
     harness.process_until(|h| h.raya().check(&convo_id, MSG));
 }
+
+/// The first text after a restart is the same as the first one ever. It is another message, with
+/// another id.
+#[test]
+fn the_same_text_after_a_restart_is_another_message() {
+    const SARO: usize = 0;
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let raya_account = harness.raya().account();
+    let convo_id = harness
+        .saro()
+        .create_direct_convo_v1(raya_account)
+        .expect("saro create convo");
+    let before = harness.saro().send_content(&convo_id, b"hi").unwrap();
+    harness.process_until(|h| h.raya().check(&convo_id, b"hi"));
+
+    harness.restart(SARO);
+    let after = harness.saro().send_content(&convo_id, b"hi").unwrap();
+    assert_ne!(before, after);
+    harness.process_until(|h| h.raya().received_messages().len() == 2);
+}

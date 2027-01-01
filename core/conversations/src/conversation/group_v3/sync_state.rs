@@ -235,6 +235,24 @@ impl GroupSyncState {
         );
     }
 
+    /// The SDS time of the last header from `signer_key`.
+    pub(crate) fn last_heard(&self, signer_key: &SignerKey) -> Option<u64> {
+        let remote = self.remote.get(signer_key)?;
+        Some(remote.lamport_timestamp)
+    }
+
+    pub(crate) fn forget_signer(&mut self, signer_key: &SignerKey) {
+        self.remote.remove(signer_key);
+    }
+
+    /// Whether `epoch_data` names a state of ours from after `since`.
+    pub(crate) fn shares_epoch_after(&self, epoch_data: &EpochData, since: u64) -> bool {
+        let ours = self.local_epoch_history();
+        epoch_data
+            .iter()
+            .any(|(epoch, state)| epoch > since && ours.get(&epoch) == Some(&state))
+    }
+
     /// Each of `signer_keys` we hold an epoch history for, newest head first.
     fn signer_epoch_histories<'a>(
         &'a self,

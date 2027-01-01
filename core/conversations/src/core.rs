@@ -1,6 +1,7 @@
 pub(crate) mod conversation_list;
 
 use crate::causal_history::{DeliveryAck, MissingMessage};
+use crate::conversation::mls_extensions::{ConvoMetaInfo, Roles};
 use crate::conversation::mls_groups::mint_convo_id;
 use crate::conversation::{
     ConversationIdRef, ConvoStatus, DirectV1Convo, DirectV2Convo, GroupV1Convo, GroupV2Convo,
@@ -11,8 +12,8 @@ use crate::kv::KvTransaction;
 use crate::service_context::{ConvoContext, ExternalServices, ServiceContext};
 use crate::service_traits::AuthService;
 use crate::storage::Namespace;
-use crate::tracked_delivery::{TrackedDelivery, TrackedMessage};
-use crate::types::{ConvoMetadata, DebugData};
+use crate::tracked_delivery::TrackedDelivery;
+use crate::types::{ConvoMetadata, DebugData, GroupChange, GroupRoles, InvitePolicy};
 use crate::{
     Clock, DeliveryInfo, DeliveryService, GroupV2Config, IdentityProvider, KvStore, Observation,
     PublishReceipt, RegistrationService, WakeupService,
@@ -21,7 +22,7 @@ use crate::{
     conversation::{Convo, ConvoBase, Debuggable, GroupConvo, Typed, mls_trace::record},
     errors::ChatError,
     inbox_v2::{InboxV2, Joined, MlsIdentityProvider},
-    outcomes::{ConversationClass, ConvoOutcome, InboxOutcome, PayloadOutcome},
+    outcomes::{ConversationClass, ConvoOutcome, InboxOutcome, PayloadOutcome, SendReport},
     proto::{EnvelopeV1, Message},
 };
 use conversation_list::ConversationList;
@@ -176,6 +177,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         self.pq_inbox.register(&mut self.services, &self.store)
     }
 
+    /// [`Self::register_keypackage`] as a client that knows no roles makes it.
+    #[cfg(feature = "test-support")]
+    pub fn register_keypackage_without_roles(&mut self) -> Result<(), ChatError> {
+        self.pq_inbox
+            .register_without_roles(&mut self.services, &self.store)
+    }
+
     pub fn create_direct_convo(
         &mut self,
         participants: ParticipantId,
@@ -276,11 +284,37 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         Ok(convo_id)
     }
 
+    /// Creates a GroupV3 conversation whose one admin is this client's participant, and in which
+    /// everybody may add people.
     pub fn create_group_convo_v3(
         &mut self,
         participants: &[ParticipantId],
         name: &str,
         desc: &str,
+    ) -> Result<ConversationId, ChatError> {
+        let roles = Roles {
+            admins: [self.services.mls_identity.participant_id()].into(),
+            invite_policy: InvitePolicy::Everyone,
+        };
+        let info = ConvoMetaInfo::new(name, desc).with_roles(Some(roles));
+        self.create_group_v3(participants, &info)
+    }
+
+    /// A GroupV3 conversation without roles, as the original makes it.
+    #[cfg(feature = "test-support")]
+    pub fn create_group_convo_v3_without_roles(
+        &mut self,
+        participants: &[ParticipantId],
+        name: &str,
+        desc: &str,
+    ) -> Result<ConversationId, ChatError> {
+        self.create_group_v3(participants, &ConvoMetaInfo::new(name, desc))
+    }
+
+    fn create_group_v3(
+        &mut self,
+        participants: &[ParticipantId],
+        info: &ConvoMetaInfo,
     ) -> Result<ConversationId, ChatError> {
         let signers = self.get_signers_for_participants(participants)?;
         let convo_id = mint_convo_id(&self.services.crypto);
@@ -290,7 +324,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             .services
             .for_convo(&self.store, namespace, &convo_id)
             .recording(GroupV3Convo::TYPE_NAME);
-        let convo = GroupV3Convo::new(&mut cx, name, desc, &signers)?;
+        let convo = GroupV3Convo::new(&mut cx, info, &signers)?;
         self.register_convo(namespace, ConvoTypeOwned::Group(Box::new(convo)))?;
 
         Ok(convo_id)
@@ -317,6 +351,83 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                 convo.id().into(),
                 "Add Member".into(),
             )),
+        })
+    }
+
+    /// Changes a group's name, description, a member's role or who may invite, for everybody in
+    /// the group. Only an admin may, and only a GroupV3 group has these.
+    ///
+    /// Returns once the change is queued. It takes effect when its commit lands, up to two minutes
+    /// later, and is made again when another member's commit wins.
+    /// [`Observation::ChangeSettled`] says whether it was made in the end. A later change to the
+    /// same thing replaces it, and nothing more is said of it.
+    pub fn group_change(&mut self, convo_id: &str, change: GroupChange) -> Result<(), ChatError> {
+        self.with_convo(convo_id, |convo, cx| match convo {
+            ConvoTypeOwned::Group(group_convo) => group_convo.change(cx, change),
+            ConvoTypeOwned::Direct(convo) => Err(ChatError::UnsupportedFunction(
+                convo.id().into(),
+                "Change details".into(),
+            )),
+        })
+    }
+
+    /// Leaves a GroupV3 group for good, with every installation of this client's participant.
+    ///
+    /// The conversation is [`ConvoStatus::Closed`] at once: nothing more is sent or read. Another
+    /// member then removes this participant for the others to see, and until one has, this client
+    /// stays on the group's address. A client of the original's can't do it, and if nobody else is
+    /// there it goes on showing who left. A group's last admin can't leave while others stay
+    /// ([`ChatError::LastAdmin`]): first [make](Self::group_change) somebody else one, and wait for
+    /// that to be settled.
+    pub fn group_leave(&mut self, convo_id: &str) -> Result<(), ChatError> {
+        self.with_convo(convo_id, |convo, cx| match convo {
+            ConvoTypeOwned::Group(group_convo) => group_convo.leave(cx),
+            ConvoTypeOwned::Direct(convo) => Err(ChatError::UnsupportedFunction(
+                convo.id().into(),
+                "Leave".into(),
+            )),
+        })
+    }
+
+    /// Whether this participant left the group, here or on another installation. `false` if it was
+    /// removed.
+    pub fn has_left(&self, convo_id: &str) -> Result<bool, ChatError> {
+        self.cached_convos
+            .get(convo_id)
+            .map(|scoped| scoped.convo.has_left())
+            .ok_or_else(|| ChatError::NoConvo(convo_id.into()))
+    }
+
+    /// Who the group's admins are, and who may invite.
+    pub fn group_roles(&self, convo_id: &str) -> Result<GroupRoles, ChatError> {
+        match self.cached_convos.get(convo_id).map(|scoped| &scoped.convo) {
+            Some(ConvoTypeOwned::Group(group_convo)) => group_convo.roles(),
+            Some(ConvoTypeOwned::Direct(_)) => Err(ChatError::UnsupportedFunction(
+                convo_id.into(),
+                "Roles".into(),
+            )),
+            None => Err(ChatError::NoConvo(convo_id.into())),
+        }
+    }
+
+    /// Changes asked for here with [`Self::group_change`] and not yet settled, oldest first.
+    pub fn group_pending_changes(&self, convo_id: &str) -> Result<Vec<GroupChange>, ChatError> {
+        match self.cached_convos.get(convo_id).map(|scoped| &scoped.convo) {
+            Some(ConvoTypeOwned::Group(group_convo)) => Ok(group_convo.pending_changes()),
+            Some(ConvoTypeOwned::Direct(_)) => Ok(Vec::new()),
+            None => Err(ChatError::NoConvo(convo_id.into())),
+        }
+    }
+
+    /// Have this client commit what the group's roles forbid it, as an altered one could.
+    #[cfg(feature = "test-support")]
+    pub fn group_ignore_roles(&mut self, convo_id: &str) -> Result<(), ChatError> {
+        self.with_convo(convo_id, |convo, _| match convo {
+            ConvoTypeOwned::Group(group_convo) => {
+                group_convo.ignore_roles();
+                Ok(())
+            }
+            ConvoTypeOwned::Direct(_) => Err(ChatError::NoConvo(convo_id.to_string())),
         })
     }
 
@@ -531,6 +642,23 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         self.with_convo(convo_id, |convo, cx| convo.send_content(cx, content))
     }
 
+    /// Publishes a message of ours again, the same bytes under the same id, so a member who already
+    /// has it ignores the copy.
+    ///
+    /// Fails with [`ChatError::CannotResend`] when that can't work any more: a member has
+    /// acknowledged the message, the group changed since it was sent (its members can no longer
+    /// read the old bytes), or too many were sent after it. Its content then needs a new message,
+    /// which shows twice to whoever did get the first.
+    pub fn resend_content(&mut self, convo_id: &str, message_id: &str) -> Result<(), ChatError> {
+        self.with_convo(convo_id, |convo, cx| convo.resend_content(cx, message_id))
+    }
+
+    /// What became of each message handed to the delivery service since the last call. A service
+    /// that never says leaves nothing here.
+    pub fn take_send_reports(&mut self) -> Vec<SendReport> {
+        self.services.ds.take_reports()
+    }
+
     // Decode bytes and send to protocol for processing.
     #[instrument(name = "core.handle_frame", skip_all, fields(user_id = %self.services.mls_identity.display_name()))]
     pub fn handle_payload(
@@ -641,17 +769,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     /// Hands what the delivery service reported under the `receipt` its `publish` returned to the
     /// conversation that published the payload: the payload's id, or `None` once the service gave
     /// up on it. A receipt no conversation waits on is ignored, so a service can report every
-    /// payload, and more than once.
+    /// payload, and more than once. What it means for the app is in [`Self::take_send_reports`].
     pub fn handle_delivery_report(
         &mut self,
         receipt: &PublishReceipt,
         info: Option<&DeliveryInfo>,
     ) -> Result<(), ChatError> {
-        let Some(TrackedMessage {
-            convo_id,
-            message_id,
-        }) = self.services.ds.take_tracked(receipt)
-        else {
+        let Some((convo_id, message_id)) = self.services.ds.settle(receipt, info.is_some()) else {
             return Ok(());
         };
         let Some(info) = info else {
@@ -764,9 +888,17 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let mut cx = self
             .services
             .for_convo(&self.store, scoped.namespace, convo_id);
+        let had_left = scoped.convo.has_left();
         let outcome = op(&mut scoped.convo, &mut cx);
+        let is_leaving = !had_left && scoped.convo.has_left();
         if outcome.is_err() {
             self.reload(convo_id);
+        } else if is_leaving {
+            // A request to leave names a leaf by its key. Invited again with the same key package,
+            // this installation would sit on that very leaf, and the old request would remove it.
+            if let Err(e) = self.register_keypackage() {
+                warn!(convo = %convo_id, error = %e, "no new key package after leaving");
+            }
         }
         outcome
     }
@@ -984,6 +1116,17 @@ impl<S: ExternalServices> Convo<S> for ConvoTypeOwned<S> {
         }
     }
 
+    fn resend_content(
+        &mut self,
+        cx: &mut ConvoContext<'_, S>,
+        message_id: &str,
+    ) -> Result<(), ChatError> {
+        match self {
+            ConvoTypeOwned::Group(group_convo) => group_convo.resend_content(cx, message_id),
+            ConvoTypeOwned::Direct(convo) => convo.resend_content(cx, message_id),
+        }
+    }
+
     fn handle_payload(
         &mut self,
         cx: &mut ConvoContext<'_, S>,
@@ -1052,6 +1195,13 @@ impl<S: ExternalServices> ConvoBase for ConvoTypeOwned<S> {
         match self {
             ConvoTypeOwned::Group(group_convo) => group_convo.pending_signers(),
             ConvoTypeOwned::Direct(convo) => convo.pending_signers(),
+        }
+    }
+
+    fn has_left(&self) -> bool {
+        match self {
+            ConvoTypeOwned::Group(group_convo) => group_convo.has_left(),
+            ConvoTypeOwned::Direct(convo) => convo.has_left(),
         }
     }
 

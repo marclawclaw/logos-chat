@@ -18,7 +18,7 @@
 //!                 └── mls_message                   bytes; TLS-serialized
 //!                     └── MlsMessage                Commit | ApplicationMessage
 //!                         └── GroupV3Frame          protobuf; ApplicationMessage only
-//!                             └── GroupV3FrameType  Content
+//!                             └── GroupV3FrameType  Content | Leave
 //!
 //! AddressedEnvelope                                 delivery address + recovery convo id
 //! └── GroupV3External                               protobuf; non-MLS frames: Beacon | Sealed
@@ -34,6 +34,7 @@ use prost::{Message, Oneof, bytes::Bytes};
 use sds::OutgoingMessage;
 
 use super::external::EpochBeacon;
+use super::leave::LeaveRequest;
 
 use crate::{
     ChatError, MessageId, SignerKey, SignerRef,
@@ -56,8 +57,9 @@ pub fn message_id_for(content: &[u8]) -> MessageId {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct GroupV3Frame {
-    //reserved 1, 5 for Frame paramters.
-    #[prost(oneof = "GroupV3FrameType", tags = "6,7")]
+    //reserved 1, 5 for Frame paramters. 7 too: the original declares it without giving it a
+    // meaning, and may crash on it.
+    #[prost(oneof = "GroupV3FrameType", tags = "6, 8")]
     pub payload: Option<GroupV3FrameType>,
 }
 
@@ -65,9 +67,18 @@ pub struct GroupV3Frame {
 pub enum GroupV3FrameType {
     #[prost(bytes = "bytes", tag = "6")]
     Content(Bytes),
+    /// The original ignores it.
+    #[prost(message, tag = "8")]
+    Leave(LeaveRequest),
 }
 
 impl GroupV3Frame {
+    pub fn from_leave(request: LeaveRequest) -> GroupV3Frame {
+        GroupV3Frame {
+            payload: Some(GroupV3FrameType::Leave(request)),
+        }
+    }
+
     pub fn from_content(bytes: &[u8]) -> GroupV3Frame {
         GroupV3Frame {
             payload: Some(GroupV3FrameType::Content(Bytes::copy_from_slice(bytes))),

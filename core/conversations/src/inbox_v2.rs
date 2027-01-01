@@ -24,7 +24,7 @@ use crate::DeliveryService;
 use crate::RegistrationService;
 use crate::conversation::GroupV1Convo;
 use crate::conversation::GroupV2Convo;
-use crate::conversation::mls_extensions::GROUP_METADATA_EXTENSION_TYPE;
+use crate::conversation::mls_extensions::{GROUP_METADATA_EXTENSION_TYPE, ROLES_PROPOSAL_TYPE};
 use crate::conversation::mls_groups::convo_id_for;
 use crate::conversation::{GroupConvo, GroupV3Convo};
 use crate::outcomes::ConversationClass;
@@ -181,8 +181,30 @@ impl InboxV2 {
         cx: &mut ServiceContext<S>,
         store: &S::CS,
     ) -> Result<(), ChatError> {
+        let proposals = vec![ProposalType::Custom(ROLES_PROPOSAL_TYPE)];
+        self.register_listing(cx, store, proposals)
+    }
+
+    /// [`Self::register`] for a client that knows no roles.
+    #[cfg(feature = "test-support")]
+    pub fn register_without_roles<S: ExternalServices>(
+        &self,
+        cx: &mut ServiceContext<S>,
+        store: &S::CS,
+    ) -> Result<(), ChatError> {
+        self.register_listing(cx, store, vec![])
+    }
+
+    fn register_listing<S: ExternalServices>(
+        &self,
+        cx: &mut ServiceContext<S>,
+        store: &S::CS,
+        proposals: Vec<ProposalType>,
+    ) -> Result<(), ChatError> {
         let tx = KvTransaction::begin(store)?;
-        let keypackage_bytes = self.create_keypackage(cx, &tx)?.tls_serialize_detached()?;
+        let keypackage_bytes = self
+            .create_keypackage(cx, &tx, proposals)?
+            .tls_serialize_detached()?;
         tx.commit()?;
 
         // TODO: publishes a single key package per installation. The intended
@@ -385,6 +407,7 @@ impl InboxV2 {
         &self,
         cx: &ServiceContext<S>,
         tx: &KvTransaction<'_>,
+        proposals: Vec<ProposalType>,
     ) -> Result<KeyPackage, ChatError> {
         // Last-resort key package. openmls consumes (deletes) a normal key
         // package's init key on the first welcome that uses it; since each
@@ -400,6 +423,7 @@ impl InboxV2 {
                 ExtensionType::LastResort,
                 ExtensionType::Unknown(GROUP_METADATA_EXTENSION_TYPE),
             ])
+            .proposals(proposals)
             .build();
         let a = KeyPackage::builder()
             .mark_as_last_resort()

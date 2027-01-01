@@ -34,7 +34,7 @@ pub use inbox_v2::{InboxV2Frame, InviteType};
 pub use kv::{KvTransaction, ScopedKvStore};
 pub use outcomes::{
     Content, ConversationClass, ConvoOutcome, DebugEvent, IgnoreReason, InboxOutcome, LossReason,
-    NewConversation, Observation, PayloadOutcome, SdsDependency,
+    NewConversation, Observation, PayloadOutcome, SdsDependency, SendReport, SendResult,
 };
 pub use service_context::ExternalServices;
 pub use service_traits::{
@@ -44,7 +44,7 @@ pub use storage::{
     IdentityStore, KvPair, KvStore, KvTx, Namespace, Scope, StorageError, StoredInstallation,
 };
 pub use types::{
-    AddressedEnvelope, ConvoMetadata, DebugData, DeliveryInfo, DeliveryMsgId, PublishReceipt,
-    PublishedId,
+    AddressedEnvelope, ChangeFailure, ConvoMetadata, DebugData, DeliveryInfo, DeliveryMsgId,
+    GroupChange, GroupRoles, InvitePolicy, PublishReceipt, PublishedId, Role,
 };
 pub use utils::{hex_trunc, trunc};

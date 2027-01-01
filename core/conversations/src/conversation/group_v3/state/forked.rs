@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
-use crate::ExternalServices;
+use crate::service_context::TxContext;
+use crate::{ChatError, ExternalServices};
 
-use super::{GroupV3ConvoData, Gv3States, StateMeta, StateOps, SyncStatus};
+use super::{GroupV3ConvoData, Gv3States, StateMeta, StateOps, StateUpdate, SyncStatus};
 
 #[derive(PartialEq, Serialize, Deserialize)]
 pub(in super::super) struct ForkedState;
@@ -26,5 +27,14 @@ impl StateMeta for ForkedState {
     }
 }
 
-/// Refuses every op until one is overridden here.
-impl<S: ExternalServices> StateOps<S> for ForkedState {}
+/// Refuses every op but these.
+impl<S: ExternalServices> StateOps<S> for ForkedState {
+    // Only those on our branch hear of it.
+    fn leave(
+        &self,
+        data: &mut GroupV3ConvoData,
+        cx: &mut TxContext<'_, S>,
+    ) -> Result<StateUpdate<()>, ChatError> {
+        data.leave(cx).map(StateUpdate::stay)
+    }
+}

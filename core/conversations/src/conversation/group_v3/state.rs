@@ -6,6 +6,7 @@
 //!   defaults.rs what each op does unless a state overrides it
 //!   idle.rs     nothing in the way
 //!   forked.rs   verified peers hold another branch
+//!   closed.rs   we left, or were removed
 //! ```
 //!
 //! - `Gv3States::dispatch` is the only way to run an op.
@@ -13,18 +14,21 @@
 //! - Sync is not a state: it is read from `GroupV3ConvoData::sync`, and a change
 //!   is offered to the current state after every op.
 
+mod closed;
 mod defaults;
 mod forked;
 mod idle;
 
+use closed::ClosedState;
 use forked::ForkedState;
 use idle::IdleState;
 use serde::{Deserialize, Serialize};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::conversation::MessageId;
 use crate::service_context::TxContext;
-use crate::{ChatError, ExternalServices, SignerKey, SignerRef};
+use crate::types::ChangeFailure;
+use crate::{ChatError, ExternalServices, GroupChange, Observation, SignerKey, SignerRef};
 
 use super::{GroupV3ConvoData, SyncStatus};
 
@@ -55,6 +59,31 @@ pub(super) trait StateOps<S: ExternalServices>: StateMeta {
         })
     }
 
+    fn change_details(
+        &self,
+        data: &mut GroupV3ConvoData,
+        _cx: &mut TxContext<'_, S>,
+        _change: GroupChange,
+    ) -> Result<StateUpdate<()>, ChatError> {
+        Err(ChatError::NotAllowedInState {
+            convo_id: data.convo_id.clone(),
+            op: "change_details",
+            state: self.name(),
+        })
+    }
+
+    fn leave(
+        &self,
+        data: &mut GroupV3ConvoData,
+        _cx: &mut TxContext<'_, S>,
+    ) -> Result<StateUpdate<()>, ChatError> {
+        Err(ChatError::NotAllowedInState {
+            convo_id: data.convo_id.clone(),
+            op: "leave",
+            state: self.name(),
+        })
+    }
+
     fn send_content(
         &self,
         data: &mut GroupV3ConvoData,
@@ -64,6 +93,19 @@ pub(super) trait StateOps<S: ExternalServices>: StateMeta {
         Err(ChatError::NotAllowedInState {
             convo_id: data.convo_id.clone(),
             op: "send_content",
+            state: self.name(),
+        })
+    }
+
+    fn resend_content(
+        &self,
+        data: &mut GroupV3ConvoData,
+        _cx: &mut TxContext<'_, S>,
+        _message_id: &str,
+    ) -> Result<StateUpdate<()>, ChatError> {
+        Err(ChatError::NotAllowedInState {
+            convo_id: data.convo_id.clone(),
+            op: "resend_content",
             state: self.name(),
         })
     }
@@ -98,6 +140,7 @@ impl<T> StateUpdate<T> {
 pub(super) enum Gv3States {
     Idle(IdleState),
     Forked(ForkedState),
+    Closed(ClosedState),
 }
 
 impl Gv3States {
@@ -112,6 +155,7 @@ impl Gv3States {
         match self {
             Gv3States::Idle(s) => s,
             Gv3States::Forked(s) => s,
+            Gv3States::Closed(s) => s,
         }
     }
 
@@ -119,6 +163,7 @@ impl Gv3States {
         match self {
             Gv3States::Idle(s) => s,
             Gv3States::Forked(s) => s,
+            Gv3States::Closed(s) => s,
         }
     }
 
@@ -133,6 +178,34 @@ impl Gv3States {
             *self = state;
             debug!(from, to = self.name(), "groupv3 state changed");
             self.meta().on_enter(data);
+        }
+    }
+
+    /// Carries on with the work that waits for the group to be quiet.
+    pub(super) fn advance<S: ExternalServices>(
+        &self,
+        data: &mut GroupV3ConvoData,
+        cx: &mut TxContext<'_, S>,
+    ) -> Vec<Observation> {
+        if data.is_closed() {
+            if let Err(e) = data.advance_leaving(cx) {
+                warn!(error = %e, "could not ask to be removed");
+            }
+            return data.fail_changes(ChangeFailure::Closed);
+        }
+        match self {
+            Gv3States::Idle(_) => {
+                data.answer_leaves(cx);
+                data.advance_changes(cx)
+            }
+            Gv3States::Forked(_) | Gv3States::Closed(_) => Vec::new(),
+        }
+    }
+
+    /// Closes the conversation once we left or were removed, whichever op brought that about.
+    pub(super) fn close_if_over(&mut self, data: &mut GroupV3ConvoData) {
+        if data.is_closed() {
+            self.set_state(data, Self::Closed(ClosedState));
         }
     }
 
