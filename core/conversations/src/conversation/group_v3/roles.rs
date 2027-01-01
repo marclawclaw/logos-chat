@@ -8,11 +8,15 @@
 //!   from those who refuse it, so with one in the group everybody follows the commit.
 //! - A commit is judged against the epoch it was made in, on arrival, and only on what every
 //!   member holds at that epoch: each must come to the same verdict, or the group splits.
-//! - Only an admin can seat a leaf under an admin's name. So a leaf that carries one is an
-//!   admin's, and its commits need no word from the auth service, whose answers differ by member
-//!   and hour.
+//! - Only an admin, or the admin's account itself, can seat a leaf under an admin's name. So a leaf
+//!   that carries one is an admin's, and its commits need no word from the auth service, whose
+//!   answers differ by member and hour.
 //! - A repair removes a leaf too, and so does answering a member who left, whoever makes the
 //!   commit. It then carries the request the leaf's owner signed for it, in a proposal of our own.
+//! - Any member may add another installation of an account that is seated, an admin's too, where
+//!   every leaf lists [`DEVICES_PROPOSAL_TYPE`]. The commit then carries what the account published
+//!   to endorse it, in the same kind of proposal. Otherwise a group whose one admin lost their
+//!   computer would stay without them.
 
 use std::collections::BTreeSet;
 
@@ -27,7 +31,9 @@ use openmls_traits::crypto::OpenMlsCrypto;
 use prost::{Message, Oneof};
 use tracing::warn;
 
-use crate::conversation::mls_extensions::{ConvoMetaInfo, ROLES_PROPOSAL_TYPE, Roles};
+use crate::conversation::mls_extensions::{
+    ConvoMetaInfo, DEVICES_PROPOSAL_TYPE, ROLES_PROPOSAL_TYPE, Roles,
+};
 use crate::conversation::mls_groups;
 use crate::conversation::mls_storage::MlsAdapter;
 use crate::conversation::mls_utils::EpochFingerprint;
@@ -61,10 +67,10 @@ pub(super) enum Refusal {
     Proposal,
 }
 
-/// What lets a member who is no admin remove another's leaf.
+/// What lets a member who is no admin remove another's leaf, or add one.
 #[derive(Clone, PartialEq, Message)]
-pub(super) struct RemovalProof {
-    #[prost(oneof = "ProofKind", tags = "1, 2")]
+pub(super) struct Proof {
+    #[prost(oneof = "ProofKind", tags = "1, 2, 3")]
     pub kind: Option<ProofKind>,
 }
 
@@ -76,6 +82,37 @@ pub(super) enum ProofKind {
     /// The owner left for good.
     #[prost(message, tag = "2")]
     Leave(LeaveRequest),
+    /// The account that the added leaves name, which has a seat already, endorses them here.
+    #[prost(message, tag = "3")]
+    Device(Endorsement),
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct Endorsement {
+    /// See [`AuthService::endorsement`].
+    #[prost(bytes = "vec", tag = "1")]
+    pub bytes: Vec<u8>,
+}
+
+impl Endorsement {
+    /// Whether this is the word of one account in `seated` for every leaf in `added`.
+    fn covers(
+        &self,
+        auth: &impl AuthService,
+        seated: &BTreeSet<ParticipantId>,
+        added: &[&LeafNode],
+    ) -> bool {
+        let Some(first) = added.first() else {
+            return false;
+        };
+        let account = participant_of(first.credential());
+        seated.contains(&account)
+            && added.iter().all(|leaf| {
+                participant_of(leaf.credential()) == account
+                    && knows_roles(leaf)
+                    && auth.is_endorsed_in(&self.bytes, &account, &SignerKey::from(*leaf))
+            })
+    }
 }
 
 /// The roles as they stand among the participants seated.
@@ -117,6 +154,11 @@ impl Standing {
             .map_or(InvitePolicy::Everyone, |roles| roles.invite_policy)
     }
 
+    /// Whether a member who is no admin may add an installation of `participant`.
+    pub(super) fn lets_anybody_add(&self, participant: &ParticipantId) -> bool {
+        self.invite_policy() == InvitePolicy::Everyone && !self.admins().contains(participant)
+    }
+
     /// The roles with the admins it names all seated, as a change to them starts from.
     pub(super) fn effective(&self) -> Roles {
         Roles {
@@ -130,10 +172,14 @@ pub(super) fn participant_of(credential: &Credential) -> ParticipantId {
     ParticipantId::from(credential.serialized_content())
 }
 
-fn knows_roles(leaf: &LeafNode) -> bool {
+fn knows(leaf: &LeafNode, proposal: u16) -> bool {
     leaf.capabilities()
         .proposals()
-        .contains(&ProposalType::Custom(ROLES_PROPOSAL_TYPE))
+        .contains(&ProposalType::Custom(proposal))
+}
+
+fn knows_roles(leaf: &LeafNode) -> bool {
+    knows(leaf, ROLES_PROPOSAL_TYPE)
 }
 
 /// Every leaf of the group. OpenMLS shows members without their capabilities, and its exported
@@ -172,6 +218,13 @@ pub(super) fn is_enforced(group: &MlsGroup) -> bool {
             false
         }
     }
+}
+
+/// Whether any member may add another installation of a seated account, in a group with roles.
+pub(super) fn knows_devices(group: &MlsGroup) -> bool {
+    is_enforced(group)
+        && leaves(group)
+            .is_ok_and(|leaves| leaves.iter().all(|leaf| knows(leaf, DEVICES_PROPOSAL_TYPE)))
 }
 
 /// The group's details with every admin who is not in `seated` taken off the list, or `None` when
@@ -222,7 +275,7 @@ pub(super) fn judge(
             Proposal::Custom(custom)
                 if custom.proposal_type() == ROLES_PROPOSAL_TYPE && proof.is_none() =>
             {
-                let decoded = RemovalProof::decode(custom.payload()).ok();
+                let decoded = Proof::decode(custom.payload()).ok();
                 proof = Some(decoded.and_then(|p| p.kind).ok_or(Refusal::Proposal)?);
             }
             _ => return Err(Refusal::Proposal),
@@ -265,6 +318,13 @@ pub(super) fn judge(
             if !added.is_empty() || !req.covers(crypto, auth, convo_id, &removed) {
                 return Err(Refusal::Removal);
             }
+        }
+        Some(ProofKind::Device(endorsement)) => {
+            let is_allowed = removed.is_empty()
+                && details.is_none()
+                && knows_devices(group)
+                && endorsement.covers(auth, &standing.seated, &added);
+            return is_allowed.then_some(()).ok_or(Refusal::Invite);
         }
     }
 
@@ -394,6 +454,22 @@ impl GroupV3ConvoData {
         self.details_without_gone_admins(&BTreeSet::new())
     }
 
+    /// What lets us add `key_packages` where the roles alone don't: they are installations of one
+    /// account that is in the group, and it says so itself.
+    pub(super) fn prove_device(
+        &self,
+        auth: &impl AuthService,
+        key_packages: &[KeyPackage],
+    ) -> Option<ProofKind> {
+        let added: Vec<_> = key_packages.iter().map(|kp| kp.leaf_node()).collect();
+        let account = participant_of(added.first()?.credential());
+        let bytes = auth.endorsement(&account)?;
+        let endorsement = Endorsement { bytes };
+        let seated = Standing::of(&self.mls_group).seated;
+        (knows_devices(&self.mls_group) && endorsement.covers(auth, &seated, &added))
+            .then_some(ProofKind::Device(endorsement))
+    }
+
     /// Stages one commit with all of `changes`, and returns it with the Welcome for those it adds.
     /// The commit takes effect here only once it is finalized.
     pub(super) fn stage_changes<S: ExternalServices>(
@@ -427,7 +503,7 @@ impl GroupV3ConvoData {
         // Only a group whose every member knows the proposal takes one with it.
         let proof = proof
             .filter(|_| is_enforced(&self.mls_group))
-            .map(|kind| RemovalProof { kind: Some(kind) }.encode_to_vec())
+            .map(|kind| Proof { kind: Some(kind) }.encode_to_vec())
             .map(|payload| {
                 Proposal::Custom(Box::new(CustomProposal::new(ROLES_PROPOSAL_TYPE, payload)))
             });

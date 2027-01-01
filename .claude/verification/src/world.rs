@@ -25,6 +25,7 @@ pub const GROUP_NAME: &str = "surprise party";
 
 struct Ident {
     who: Who,
+    account: Who,
     signer: SignerKey,
     key: Ed25519SigningKey,
 }
@@ -34,7 +35,7 @@ impl IdentityProvider for Ident {
         &self.signer
     }
     fn participant_id(&self) -> ParticipantId {
-        NAMES[self.who].as_bytes().into()
+        participant(self.account)
     }
     fn display_name(&self) -> String {
         NAMES[self.who].into()
@@ -44,9 +45,20 @@ impl IdentityProvider for Ident {
     }
 }
 
+fn participant(account: Who) -> ParticipantId {
+    NAMES[account].as_bytes().into()
+}
+
 /// The accounts: who each signer acts for, and which signers were revoked.
 #[derive(Clone, Debug, Default)]
 struct Accounts(Arc<Mutex<Vec<(ParticipantId, SignerKey, bool)>>>);
+
+impl Accounts {
+    fn endorse(&self, account: Who, signer: &SignerKey) {
+        let mut accounts = self.0.lock().unwrap();
+        accounts.push((participant(account), signer.clone(), false));
+    }
+}
 
 impl AuthService for Accounts {
     type Error = String;
@@ -68,6 +80,16 @@ impl AuthService for Accounts {
             .iter()
             .filter(|(p, _, revoked)| p == of && !revoked);
         Ok(of.map(|(_, s, _)| s.clone()).collect())
+    }
+
+    /// The keys one after the other. Nobody here forges one.
+    fn endorsement(&self, of: &ParticipantId) -> Option<Vec<u8>> {
+        let signers = self.signers_for_participant(of).ok()?;
+        Some(signers.iter().flat_map(|s| s.as_bytes().to_vec()).collect())
+    }
+
+    fn is_endorsed_in(&self, shown: &[u8], _: &ParticipantId, signer: SignerRef) -> bool {
+        shown.chunks(32).any(|key| key == signer.as_bytes())
     }
 }
 
@@ -163,6 +185,7 @@ struct Member {
     core: Client,
     clock: MockClock,
     signer: SignerKey,
+    account: Who,
 }
 
 /// A message on a member's screen.
@@ -225,16 +248,17 @@ impl World {
         let clients = (0..NAMES.len()).map(|who| {
             let key = Ed25519SigningKey::generate();
             let signer = SignerKey::from(key.verifying_key());
+            let new_device = scenario.new_device.filter(|(device, _)| *device == who);
+            let account = new_device.map_or(who, |(_, of)| of);
             let ident = Ident {
                 who,
+                account,
                 signer: signer.clone(),
                 key,
             };
-            accounts
-                .0
-                .lock()
-                .unwrap()
-                .push((ident.participant_id(), signer.clone(), false));
+            if new_device.is_none() {
+                accounts.endorse(account, &signer);
+            }
             let net = Net {
                 wire: wire.clone(),
                 at: 0,
@@ -259,6 +283,7 @@ impl World {
                 core,
                 clock,
                 signer,
+                account,
             }
         });
         let clients = clients.collect();
@@ -422,6 +447,19 @@ impl World {
     /// Whether the app took it.
     pub fn leave(&mut self, who: Who) -> bool {
         self.members[who].core.group_leave(&self.convo).is_ok()
+    }
+
+    /// Whose account this is a device of.
+    pub fn account(&self, who: Who) -> Who {
+        self.members[who].account
+    }
+
+    /// The account owner starts to use this device.
+    pub fn endorse(&mut self, who: Who) {
+        let Member {
+            signer, account, ..
+        } = &self.members[who];
+        self.accounts.endorse(*account, signer);
     }
 
     /// The account owner withdraws this device, as for a stolen one.

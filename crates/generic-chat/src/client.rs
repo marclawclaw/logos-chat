@@ -340,6 +340,17 @@ where
         self.change_group(convo_id, GroupChange::Role { account, role })
     }
 
+    /// The signers of every installation this account endorses, this one included, fetched anew.
+    ///
+    /// Installations are in a conversation together: a new conversation starts with all of them,
+    /// and a GroupV3 or DirectV2 one adds an installation it lacks within minutes of this call.
+    /// So call it from time to time, as another installation doesn't announce itself. The other
+    /// members notice it too, later, in case none of this account's installations is running.
+    pub fn refresh_own_installations(&self) -> Result<Vec<libchat::SignerKey>, ClientError> {
+        let core = self.core.lock();
+        core.refresh_own_installations().map_err(Into::into)
+    }
+
     /// Leave a group for good, with every installation of this account.
     ///
     /// The conversation is closed at once: it reads [`ConvoStatus::Closed`], nothing more is sent

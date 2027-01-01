@@ -38,7 +38,7 @@ pub const REGISTRY_ENDPOINT: &str = "https://devnet.chat-kc.logos.co";
 
 /// How long a held account log confirms a peer's signer before re-fetching,
 /// and so how long a revoked signer can still pass.
-const AUTH_CACHE_TTL: Duration = Duration::from_mins(30);
+const AUTH_CACHE_TTL: Duration = Duration::from_mins(10);
 
 /// Configuration for opening a Logos client.
 ///

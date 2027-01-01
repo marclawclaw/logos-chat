@@ -27,12 +27,23 @@ pub const SDS_KEYS_EXTENSION_TYPE: u16 = 0xFF02;
 /// some of them refuse.
 pub const ROLES_PROPOSAL_TYPE: u16 = 0xFF03;
 
+/// A leaf that lists this proposal type belongs to a client that lets any member add another
+/// installation of a seated account, with the account's own word for it. Nobody sends a proposal of
+/// this type: the word travels in one of [`ROLES_PROPOSAL_TYPE`]. Like the roles, it counts only
+/// while every leaf lists it.
+pub const DEVICES_PROPOSAL_TYPE: u16 = 0xFF04;
+
+/// The proposals of our own that this client's leaves list.
+pub fn known_proposals() -> [ProposalType; 2] {
+    [ROLES_PROPOSAL_TYPE, DEVICES_PROPOSAL_TYPE].map(ProposalType::Custom)
+}
+
 pub fn capabilities_with_group_metadata() -> Capabilities {
     Capabilities::new(
         None, // default protocol versions
         None, // default ciphersuites
         Some(&[ExtensionType::Unknown(GROUP_METADATA_EXTENSION_TYPE)]),
-        Some(&[ProposalType::Custom(ROLES_PROPOSAL_TYPE)]),
+        Some(&known_proposals()),
         None, // default credential types
     )
 }

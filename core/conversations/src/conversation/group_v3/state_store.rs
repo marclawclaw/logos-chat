@@ -19,6 +19,7 @@ use super::additions::{StoredAdditions, WantedAdditions};
 use super::beacons::{Beacons, StoredBeacons};
 use super::commits::DeferredCommit;
 use super::debug_data::DebugState;
+use super::devices::Devices;
 use super::finality::{StoredTimeout, Timeout};
 use super::invitations::Invitations;
 use super::leave::{HeardLeave, Leaving};
@@ -50,6 +51,7 @@ struct StateOut<'a> {
     leaving: Option<&'a Leaving>,
     leaves: &'a [HeardLeave],
     wanted_removals: StoredRemovals,
+    removed_participants: StoredRemovals,
     additions: StoredAdditions,
 }
 
@@ -82,6 +84,8 @@ struct StateIn {
     /// Missing in what was stored before removals were remembered.
     #[serde(default)]
     wanted_removals: StoredRemovals,
+    #[serde(default)]
+    removed_participants: StoredRemovals,
     #[serde(default)]
     additions: StoredAdditions,
 }
@@ -116,7 +120,8 @@ pub(super) fn store(kv: ScopedKvStore<'_>, group: &GroupV3Convo) -> Result<(), C
         refused: &data.refused,
         leaving: data.leaving.as_ref(),
         leaves: &data.leaves,
-        wanted_removals: data.wanted_removals.stored(),
+        wanted_removals: data.wanted_removals.stored_signers(),
+        removed_participants: data.wanted_removals.stored_participants(),
         additions: data.additions.stored(),
     };
     let bytes = serde_json::to_vec(&state).map_err(ChatError::generic)?;
@@ -133,6 +138,8 @@ pub(super) struct Replaced {
     leaving: Option<Leaving>,
     #[serde(default)]
     wanted_removals: StoredRemovals,
+    #[serde(default)]
+    removed_participants: StoredRemovals,
     #[serde(default)]
     additions: StoredAdditions,
     sync: Option<StoredSyncState>,
@@ -162,7 +169,10 @@ impl Replaced {
         let shared = sync
             .and_then(|sync| GroupSyncState::restore(own.clone(), sync).last_shared_epoch(members));
         (
-            WantedRemovals::restore(self.wanted_removals.clone()),
+            WantedRemovals::restore(
+                self.wanted_removals.clone(),
+                self.removed_participants.clone(),
+            ),
             WantedAdditions::restore(self.additions.clone()).carried_over(shared),
         )
     }
@@ -210,9 +220,10 @@ pub(super) fn load<S: ExternalServices>(
         leaves: state.leaves,
         #[cfg(feature = "test-support")]
         ignores_roles: false,
-        wanted_removals: WantedRemovals::restore(state.wanted_removals),
+        wanted_removals: WantedRemovals::restore(state.wanted_removals, state.removed_participants),
         additions: WantedAdditions::restore(state.additions),
         revocations: Revocations::default(),
+        devices: Devices::default(),
     };
     Ok(GroupV3Convo {
         data,

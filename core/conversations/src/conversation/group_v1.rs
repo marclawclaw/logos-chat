@@ -622,7 +622,13 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
                         warn!(convo = %self.convo_id, "dropping message without a payload");
                         return Ok(ConvoOutcome::empty(self.id().to_string()));
                     };
-                    cx.services.causal.on_receive(&self.convo_id, &reliable);
+                    let own = self.mls_group.own_leaf_node().map(|leaf| leaf.credential());
+                    let causal = &cx.services.causal;
+                    if sender.as_ref().map(|leaf| &leaf.credential) == own {
+                        causal.on_receive_from_sibling(&self.convo_id, &reliable);
+                    } else {
+                        causal.on_receive(&self.convo_id, &reliable);
+                    }
                     self.store_clock(cx)?;
                     if let Some(leaf) = &sender {
                         let seen = reliable.causal_history.iter();

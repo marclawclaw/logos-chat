@@ -23,8 +23,8 @@ const ASK_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const APPLIED_ADDITION_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The wait after an addition that could not be sent, for example for want of a key package.
-const FIRST_RETRY: Duration = Duration::from_secs(60);
-const LAST_RETRY: Duration = Duration::from_secs(60 * 60);
+pub(super) const FIRST_RETRY: Duration = Duration::from_secs(60);
+pub(super) const LAST_RETRY: Duration = Duration::from_secs(60 * 60);
 
 /// Additions the user asked for.
 #[derive(Default)]
@@ -170,17 +170,21 @@ impl GroupV3ConvoData {
         if self.additions.retry.is_some_and(|(at, _)| now < at) {
             return Vec::new();
         }
-        let awaited = |signer: &SignerKey| {
-            self.deferred_commits.values().any(|deferred| {
-                matches!(deferred, DeferredCommit::Staged(commit)
-                    if removals::invited_signers(commit, &[]).contains(signer))
-            })
-        };
         let wanted = self.additions.wanted.iter();
         wanted
-            .filter(|(signer, addition)| addition.applied.is_none() && !awaited(signer))
+            .filter(|(signer, addition)| {
+                addition.applied.is_none() && !self.addition_awaits_finality(signer)
+            })
             .map(|(signer, _)| signer.clone())
             .collect()
+    }
+
+    /// Whether another member's commit that we hold adds `signer`.
+    pub(super) fn addition_awaits_finality(&self, signer: &SignerKey) -> bool {
+        self.deferred_commits.values().any(|deferred| {
+            matches!(deferred, DeferredCommit::Staged(commit)
+                if removals::invited_signers(commit, &[]).contains(signer))
+        })
     }
 
     /// Whether we keep asking to add `signer`.

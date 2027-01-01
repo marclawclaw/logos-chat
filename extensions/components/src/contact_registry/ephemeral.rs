@@ -22,6 +22,11 @@ impl EphemeralRegistry {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Loses a key package, as a registry does once it expires.
+    pub fn unregister(&self, device_id: &str) {
+        self.key_packages.lock().unwrap().remove(device_id);
+    }
 }
 
 impl Debug for EphemeralRegistry {

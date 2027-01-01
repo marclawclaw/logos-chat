@@ -147,6 +147,13 @@ pub(super) struct HeardLeave {
     due: Duration,
 }
 
+impl HeardLeave {
+    /// The leaver's key.
+    pub(super) fn signer(&self) -> &[u8] {
+        &self.signer_key
+    }
+}
+
 /// How many turns the member at `place` in the order waits: one for the second, two for the third
 /// and fourth, three for the next four. A group where most are away still gets there.
 fn turns_before(place: usize) -> u32 {

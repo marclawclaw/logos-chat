@@ -220,6 +220,21 @@ impl CausalHistoryStore {
         conversation_id: &str,
         payload: &ReliablePayload,
     ) -> Vec<MissingMessage> {
+        self.receive(conversation_id, payload, true)
+    }
+
+    /// [`Self::on_receive`] for a payload from our own account's other installation. That it has a
+    /// message of ours does not mean that a peer does.
+    pub(crate) fn on_receive_from_sibling(&self, conversation_id: &str, payload: &ReliablePayload) {
+        self.receive(conversation_id, payload, false);
+    }
+
+    fn receive(
+        &self,
+        conversation_id: &str,
+        payload: &ReliablePayload,
+        acknowledges: bool,
+    ) -> Vec<MissingMessage> {
         let Ok(payload_sender) = SignerKey::try_from(payload.sender_id.as_str()) else {
             tracing::warn!(convo = %conversation_id, "ignoring causal history with a malformed sender id");
             return Vec::new();
@@ -245,7 +260,8 @@ impl CausalHistoryStore {
 
             // The sender named one of ours, so it has it. Reported once per
             // peer per message, and never for the message's own author.
-            if state.own.contains(&entry.message_id)
+            if acknowledges
+                && state.own.contains(&entry.message_id)
                 && payload_sender != entry_sender
                 && state
                     .acked_by
@@ -457,6 +473,21 @@ mod tests {
             alice_store.take_acks().is_empty(),
             "a peer's acknowledgement of one message is reported once"
         );
+    }
+
+    /// Alice's other computer has the message. Bob may still not.
+    #[test]
+    fn our_own_other_installation_does_not_acknowledge() {
+        let (laptop, desktop) = (new_signer(), new_signer());
+        let laptop_store = CausalHistoryStore::new();
+        let desktop_store = CausalHistoryStore::new();
+
+        let hello = payload(&laptop_store, "c", &laptop, b"hello");
+        desktop_store.on_receive("c", &hello);
+        let more = payload(&desktop_store, "c", &desktop, b"from my desk");
+        laptop_store.on_receive_from_sibling("c", &more);
+
+        assert!(laptop_store.take_acks().is_empty());
     }
 
     /// Carol's reply names Bob's message, not ours — nothing for us to report.

@@ -276,15 +276,19 @@ impl SdsChannel {
 
     /// Processes an inbout message with SDS.
     /// A message refused based on SDS criterial logs a warning rather tha emitting an error.
+    ///
+    /// `siblings` are our own account's other installations. That one of them has a message of ours
+    /// does not mean that anybody received it, so what they say of ours is passed over.
     pub(super) fn receive<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
         message: EncryptedSdsMessage,
         delivery_info: Option<&DeliveryInfo>,
+        siblings: &[String],
     ) -> Result<SdsOutput, ChatError> {
         let mut output = SdsOutput::default();
         // Not ours to read: an outsider's, or encrypted under a key we never held or dropped.
-        let record = match message.decrypt(&self.keys) {
+        let mut record = match message.decrypt(&self.keys) {
             Ok(record) => record,
             Err(e) => {
                 debug!(convo = %self.convo_id, error = %e, "dropping an sds message we cannot decrypt");
@@ -297,6 +301,11 @@ impl SdsChannel {
         {
             warn!(convo = %self.convo_id, "dropping a record whose content does not match its id");
             return Ok(output);
+        }
+        if siblings.contains(&record.header.sender_id) {
+            record.header.bloom_filter = None;
+            let history = &mut record.header.causal_history;
+            history.retain(|entry| !self.sent.contains_key(&entry.message_id));
         }
         // A sync carries no message, so it has no steps to report.
         let message_id = record
