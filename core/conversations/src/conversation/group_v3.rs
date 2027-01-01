@@ -22,6 +22,7 @@ mod past_epochs;
 mod payloads;
 mod readd;
 mod roles;
+mod removals;
 mod sds_channel;
 mod sds_fs;
 mod sds_store;
@@ -79,6 +80,7 @@ use self::leave::{HeardLeave, Leaving};
 use self::past_epochs::PastEpochs;
 use self::payloads::EncryptedSdsMessage;
 use self::roles::Changes;
+use self::removals::{Revocations, WantedRemovals};
 use self::sds_channel::{MAX_GROUP_ID_LEN, SDS_TICK_INTERVAL, SdsChannel};
 use self::sds_fs::{ReliabilityKeys, WelcomeKeys};
 use self::send::Outgoing;
@@ -208,7 +210,14 @@ impl GroupV3Convo {
             }
             if let Some(held) = &held {
                 forget_held_group(cx.kv, held, &data.mls_group)?;
-                data.changes = Replaced::read(cx.kv)?.changes;
+                let replaced = Replaced::read(cx.kv)?;
+                // Keep the removals we asked for if a fork is why the group is replaced: the
+                // branch we join may still have those members. Invited back after a removal, we
+                // start afresh.
+                if held.is_active() {
+                    data.wanted_removals = replaced.wanted_removals();
+                }
+                data.changes = replaced.changes;
                 cx.services.readd_pending.remove(&data.convo_id);
                 info!(convo = %data.convo_id, "a Welcome replaced a group we held");
             }
@@ -345,6 +354,9 @@ struct GroupV3ConvoData {
     /// Commits what the roles forbid, as an altered client could.
     #[cfg(feature = "test-support")]
     ignores_roles: bool,
+    /// Removals we asked for.
+    wanted_removals: WantedRemovals,
+    revocations: Revocations,
 }
 
 impl GroupV3ConvoData {
@@ -468,6 +480,8 @@ impl GroupV3ConvoData {
             leaves: Vec::new(),
             #[cfg(feature = "test-support")]
             ignores_roles: false,
+            wanted_removals: WantedRemovals::default(),
+            revocations: Revocations::default(),
         })
     }
 }
@@ -875,6 +889,18 @@ where
                 data.send_again(cx.services.clock.now());
             }
             observations.extend(convo.state.advance(data, cx));
+
+            let due = data.due_removals(cx.services);
+            if !due.is_empty() {
+                let due: Vec<_> = due.iter().collect();
+                info!(convo = %data.convo_id, signers = due.len(), "removing members again, or after a revocation");
+                let sent = convo
+                    .state
+                    .dispatch(data, |state, data| state.remove_signer(data, cx, &due));
+                if let Err(e) = sent {
+                    warn!(convo = %data.convo_id, error = %e, "removal not sent, trying again");
+                }
+            }
 
             let mut outcome = ConvoOutcome {
                 observations,

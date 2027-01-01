@@ -40,6 +40,7 @@ pub(super) fn remove_signer<S: ExternalServices>(
 
     data.send_pending_commit(cx, commit_msg)?;
     data.defer_pending_commit(cx.services, vec![])?;
+    data.want_removed(signers);
     Ok(StateUpdate::stay(()))
 }
 

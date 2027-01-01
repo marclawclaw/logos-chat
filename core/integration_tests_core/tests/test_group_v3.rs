@@ -7,7 +7,8 @@ use integration_tests_core::TestHarness;
 use libchat::DeliveryService as _;
 use libchat::test_support::group_v3_wire;
 use libchat::{
-    DebugEvent, DeliveryInfo, DeliveryMsgId, KvTransaction, Namespace, Observation, PayloadOutcome,
+    ChatError, DebugEvent, DeliveryInfo, DeliveryMsgId, KvTransaction, Namespace, Observation,
+    PayloadOutcome,
 };
 use tracing::info;
 
@@ -1139,4 +1140,134 @@ fn groupv3_a_lost_invitation_is_sent_again_until_it_arrives() {
     assert_eq!(invitations.get(), 2);
     pass(&mut harness, 600);
     assert_eq!(invitations.get(), 2);
+}
+
+/// Saro removes Pax while Raya adds Mira. The group finalizes only one of the two commits, and
+/// chance decides which. Pax must be out either way, so this runs a few times.
+#[test]
+fn groupv3_removal_that_loses_to_another_commit_still_happens() {
+    for _ in 0..8 {
+        let mut harness = TestHarness::<4>::new(|_, _| {});
+        let convo_id = create_group_for_adds(&mut harness);
+        let (pax, mira) = (harness.pax().account(), harness.mira().account());
+        harness
+            .saro()
+            .group_add_participants(&convo_id, std::slice::from_ref(&pax))
+            .expect("saro adds pax");
+        harness.process_until_label("Pax join", |h| {
+            h.pax().convo_count() == 1
+                && h.raya().group_signers(&convo_id).map_or(0, |s| s.len()) == 3
+        });
+
+        harness
+            .saro()
+            .group_remove_participants(&convo_id, &[pax])
+            .expect("saro removes pax");
+        harness
+            .raya()
+            .group_add_participants(&convo_id, &[mira])
+            .expect("raya adds mira");
+        let pax_key = harness.pax().signer_key();
+        harness.process_until_within("Pax is out", Duration::from_secs(600), |h| {
+            let without_pax = |signers: Result<Vec<_>, _>| {
+                signers.is_ok_and(|s: Vec<libchat::AuthenticatedSigner>| {
+                    s.iter().all(|s| *s.signer() != pax_key)
+                })
+            };
+            without_pax(h.saro().group_signers(&convo_id))
+                && without_pax(h.raya().group_signers(&convo_id))
+        });
+
+        harness
+            .saro()
+            .send_content(&convo_id, b"after")
+            .expect("saro send");
+        harness.process_until_label("Raya receives", |h| h.raya().check(&convo_id, b"after"));
+        harness.process(Duration::from_secs(5));
+        assert!(!harness.pax().check(&convo_id, b"after"));
+    }
+}
+
+/// Nobody can write to a revoked device, and the group removes it without being asked.
+#[test]
+fn groupv3_revoked_member_is_removed() {
+    let mut harness = TestHarness::<4>::new(|_, _| {});
+    let convo_id = create_group_for_adds(&mut harness);
+    let pax = harness.pax().account();
+    harness
+        .saro()
+        .group_add_participants(&convo_id, &[pax])
+        .expect("saro adds pax");
+    harness.process_until_label("Pax join", |h| {
+        h.pax().convo_count() == 1 && h.raya().group_signers(&convo_id).map_or(0, |s| s.len()) == 3
+    });
+
+    let pax_key = harness.pax().signer_key();
+    harness.auth().revoke(pax_key.clone());
+    let refused = harness.saro().send_content(&convo_id, b"too soon");
+    assert!(
+        matches!(&refused, Err(ChatError::RevokedMember(signer)) if *signer == pax_key),
+        "{refused:?}"
+    );
+
+    harness.process_until_within("Pax is out", Duration::from_secs(600), |h| {
+        !h.pax().can_send(&convo_id)
+    });
+    harness
+        .saro()
+        .send_content(&convo_id, b"after")
+        .expect("saro send");
+    harness.process_until_label("Raya receives", |h| h.raya().check(&convo_id, b"after"));
+    assert!(!harness.pax().check(&convo_id, b"after"));
+}
+
+/// Saro's app restarts between asking for Pax's removal and learning which commit won.
+#[test]
+fn groupv3_removal_survives_a_restart() {
+    const SARO: usize = 0;
+    for _ in 0..4 {
+        let mut harness = TestHarness::<4>::new(|_, _| {});
+        let convo_id = create_group_for_adds(&mut harness);
+        let (pax, mira) = (harness.pax().account(), harness.mira().account());
+        harness
+            .saro()
+            .group_add_participants(&convo_id, std::slice::from_ref(&pax))
+            .expect("saro adds pax");
+        harness.process_until_label("Pax join", |h| {
+            h.pax().convo_count() == 1
+                && h.raya().group_signers(&convo_id).map_or(0, |s| s.len()) == 3
+        });
+
+        harness
+            .saro()
+            .group_remove_participants(&convo_id, &[pax])
+            .expect("saro removes pax");
+        harness
+            .raya()
+            .group_add_participants(&convo_id, &[mira])
+            .expect("raya adds mira");
+        harness.process(Duration::from_secs(1));
+        harness.restart(SARO);
+        let pax_key = harness.pax().signer_key();
+        harness.process_until_within("Pax is out", Duration::from_secs(900), |h| {
+            let members = |signers: Result<Vec<libchat::AuthenticatedSigner>, _>| {
+                let signers = signers.unwrap_or_default();
+                signers
+                    .iter()
+                    .map(|s| s.signer().clone())
+                    .collect::<Vec<_>>()
+            };
+            let (saro, raya) = (
+                members(h.saro().group_signers(&convo_id)),
+                members(h.raya().group_signers(&convo_id)),
+            );
+            saro == raya && !saro.contains(&pax_key)
+        });
+        harness
+            .raya()
+            .send_content(&convo_id, b"after")
+            .expect("raya send");
+        harness.process_until_label("Saro receives", |h| h.saro().check(&convo_id, b"after"));
+        assert!(!harness.pax().check(&convo_id, b"after"));
+    }
 }

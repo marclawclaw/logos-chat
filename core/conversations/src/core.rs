@@ -7,7 +7,9 @@ use crate::conversation::{
     ConversationIdRef, ConvoStatus, DirectV1Convo, DirectV2Convo, GroupV1Convo, GroupV2Convo,
     GroupV3Convo, HasStatus, Identified, MessageId, PayloadTag,
 };
-use crate::identity::{AuthenticatedSigner, ParticipantId, Signer, SignerKey, SignerRef};
+use crate::identity::{
+    AuthStatus, AuthenticatedSigner, ParticipantId, Signer, SignerKey, SignerRef,
+};
 use crate::kv::KvTransaction;
 use crate::service_context::{ConvoContext, ExternalServices, ServiceContext};
 use crate::service_traits::AuthService;
@@ -544,6 +546,23 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             .collect())
     }
 
+    /// `group_signers` leaves a revoked member out, but it still reads what we send until it is
+    /// removed, so we send nothing until then.
+    fn refuse_revoked_members(&self, convo_id: &str) -> Result<(), ChatError> {
+        let scoped = self
+            .cached_convos
+            .get(convo_id)
+            .ok_or_else(|| ChatError::NoConvo(convo_id.to_string()))?;
+        let own = self.services.mls_identity.signer_key();
+        let revoked = scoped.convo.signers()?.into_iter().find(|member| {
+            member.signer != *own && member.auth_status(&self.services.auth) == AuthStatus::Revoked
+        });
+        match revoked {
+            Some(member) => Err(ChatError::RevokedMember(member.signer)),
+            None => Ok(()),
+        }
+    }
+
     /// How the conversation is doing, as an app needs to know it.
     pub fn convo_status(&self, convo_id: &str) -> Result<ConvoStatus, ChatError> {
         let convo = self
@@ -639,6 +658,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     /// id assigned to the message so later acknowledgements can be matched to
     /// it.
     pub fn send_content(&mut self, convo_id: &str, content: &[u8]) -> Result<MessageId, ChatError> {
+        self.refuse_revoked_members(convo_id)?;
         self.with_convo(convo_id, |convo, cx| convo.send_content(cx, content))
     }
 
@@ -650,6 +670,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     /// read the old bytes), or too many were sent after it. Its content then needs a new message,
     /// which shows twice to whoever did get the first.
     pub fn resend_content(&mut self, convo_id: &str, message_id: &str) -> Result<(), ChatError> {
+        self.refuse_revoked_members(convo_id)?;
         self.with_convo(convo_id, |convo, cx| convo.resend_content(cx, message_id))
     }
 

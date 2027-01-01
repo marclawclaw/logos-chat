@@ -21,6 +21,7 @@ use super::finality::{StoredTimeout, Timeout};
 use super::invitations::Invitations;
 use super::leave::{HeardLeave, Leaving};
 use super::past_epochs::PastEpochs;
+use super::removals::{Revocations, StoredRemovals, WantedRemovals};
 use super::sds_channel::SdsChannel;
 use super::state::Gv3States;
 use super::sync_state::{GroupSyncState, StoredSyncState};
@@ -46,6 +47,7 @@ struct StateOut<'a> {
     refused: &'a VecDeque<(Vec<u8>, u64)>,
     leaving: Option<&'a Leaving>,
     leaves: &'a [HeardLeave],
+    wanted_removals: StoredRemovals,
 }
 
 /// The group's state as [`load`] reads it back.
@@ -74,6 +76,9 @@ struct StateIn {
     leaving: Option<Leaving>,
     #[serde(default)]
     leaves: Vec<HeardLeave>,
+    /// Missing in what was stored before removals were remembered.
+    #[serde(default)]
+    wanted_removals: StoredRemovals,
 }
 
 /// An MLS message as it travels, without the framing that names its kind.
@@ -106,6 +111,7 @@ pub(super) fn store(kv: ScopedKvStore<'_>, group: &GroupV3Convo) -> Result<(), C
         refused: &data.refused,
         leaving: data.leaving.as_ref(),
         leaves: &data.leaves,
+        wanted_removals: data.wanted_removals.stored(),
     };
     let bytes = serde_json::to_vec(&state).map_err(ChatError::generic)?;
     Ok(kv.put(STATE_KEY, &bytes)?)
@@ -119,6 +125,8 @@ pub(super) struct Replaced {
     pub changes: Vec<GroupChange>,
     #[serde(default)]
     leaving: Option<Leaving>,
+    #[serde(default)]
+    wanted_removals: StoredRemovals,
 }
 
 impl Replaced {
@@ -132,6 +140,11 @@ impl Replaced {
 
     pub(super) fn has_left(&self) -> bool {
         self.leaving.is_some()
+    }
+
+    /// The removals it asked for.
+    pub(super) fn wanted_removals(&self) -> WantedRemovals {
+        WantedRemovals::restore(self.wanted_removals.clone())
     }
 }
 
@@ -177,6 +190,8 @@ pub(super) fn load<S: ExternalServices>(
         leaves: state.leaves,
         #[cfg(feature = "test-support")]
         ignores_roles: false,
+        wanted_removals: WantedRemovals::restore(state.wanted_removals),
+        revocations: Revocations::default(),
     };
     Ok(GroupV3Convo {
         data,

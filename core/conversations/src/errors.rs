@@ -73,6 +73,9 @@ pub enum ChatError {
     /// No copy of the message is kept that its receivers could still read and recognise.
     #[error("message {0} can't be sent again as it was")]
     CannotResend(MessageId),
+    // A group removes the signer by itself. A direct conversation can't: start a new one.
+    #[error("not sent: {0} was revoked by its account, but could still read this conversation")]
+    RevokedMember(SignerKey),
     #[error("you can't start a direct conversation with yourself")]
     CannotMessageSelf,
     #[error("authentication failed: SignerKey({0}) is not valid for participant_id({1})")]

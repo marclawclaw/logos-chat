@@ -9,7 +9,7 @@ use crate::service_context::{ServiceContext, TxContext};
 use crate::{AddressedEnvelope, ChatError, ConvoOutcome, ExternalServices, Observation};
 
 use super::send::Outgoing;
-use super::{GroupV3ConvoData, readd, trace};
+use super::{GroupV3ConvoData, readd, removals, trace};
 
 /// A commit that has been generated, but not applied. Commits are either `Pending` created by this member, or `Staged`.
 /// PendingCommits are grouped with the outbound payloads, so that welcomes are not sent until the commit is finalized.
@@ -85,10 +85,16 @@ impl GroupV3ConvoData {
                     .pending_commit()
                     .map(|commit| readd::readded_signers(&self.mls_group, commit))
                     .unwrap_or_default();
+                let invited = self
+                    .mls_group
+                    .pending_commit()
+                    .map(|commit| removals::invited_signers(commit, &readded))
+                    .unwrap_or_default();
                 self.mls_group
                     .merge_pending_commit(&cx.mls())
                     .map_err(ChatError::generic)?;
                 self.note_readds(readded);
+                self.forgive_invited(&invited);
                 payloads
             }
             DeferredCommit::Staged(commit) => {
@@ -96,10 +102,12 @@ impl GroupV3ConvoData {
                     return Err(ChatError::generic("commit is not for the next epoch"));
                 }
                 let readded = readd::readded_signers(&self.mls_group, &commit);
+                let invited = removals::invited_signers(&commit, &readded);
                 self.mls_group
                     .merge_staged_commit(&cx.mls(), commit)
                     .map_err(ChatError::generic)?;
                 self.note_readds(readded);
+                self.forgive_invited(&invited);
                 vec![]
             }
         };
