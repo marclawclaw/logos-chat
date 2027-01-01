@@ -68,7 +68,7 @@ impl<D: Debug> Debug for ContactRegistry<D> {
 #[derive(Debug, thiserror::Error)]
 pub enum ContactRegistryError {
     #[error("http: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     #[error("server returned status {0}: {1}")]
     Server(u16, String),
     #[error("decode: {0}")]
@@ -79,6 +79,14 @@ pub enum ContactRegistryError {
     SignatureInvalid,
     #[error("publish over delivery: {0}")]
     Publish(String),
+}
+
+/// Without the URL, which ends up in logs: it says whom somebody looked up, and a
+/// private registry's holds the secret that opens it.
+impl From<reqwest::Error> for ContactRegistryError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Http(e.without_url())
+    }
 }
 
 impl<D> ContactRegistry<D> {
@@ -442,11 +450,12 @@ mod tests {
         // submission goes down the HTTP path, not over delivery.
         let mut registry = ContactRegistry::new(
             CapturingDelivery::default(),
-            "http://127.0.0.1:9",
+            "http://127.0.0.1:9/secret",
             RegistryPublishMode::Http,
         );
         let err = registry.register(&TestIdent::new(), vec![1]).unwrap_err();
         assert!(matches!(err, ContactRegistryError::Http(_)));
+        assert!(!err.to_string().contains("secret"), "{err}");
         assert!(registry.delivery.published.is_empty());
     }
 

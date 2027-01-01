@@ -30,7 +30,7 @@ const MAX_ARTIFACT_BYTES: u64 = 64 + MAX_PAYLOAD_BYTES as u64;
 #[derive(Debug, thiserror::Error)]
 pub enum HttpAccountError {
     #[error("http: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     #[error("server returned status {0}: {1}")]
     Server(u16, String),
     #[error("reading response: {0}")]
@@ -43,6 +43,14 @@ pub enum HttpAccountError {
     NotChatEnabled,
     #[error("No account was found for address {0}")]
     AccountNotFound(String),
+}
+
+/// Without the URL, which ends up in logs: it says whom somebody looked up, and a
+/// private registry's holds the secret that opens it.
+impl From<reqwest::Error> for HttpAccountError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Http(e.without_url())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +247,17 @@ mod tests {
     use logos_account::{Account, ChatWrite};
 
     use super::*;
+
+    #[test]
+    fn an_error_keeps_the_registrys_url_to_itself() {
+        let client = HttpAuthClient::new("http://127.0.0.1:9/secret");
+        let account = Ed25519SigningKey::generate();
+        let err = client
+            .fetch(&AccountAddr::from(&account.verifying_key()))
+            .unwrap_err();
+        assert!(matches!(err, HttpAccountError::Http(_)), "{err}");
+        assert!(!err.to_string().contains("secret"), "{err}");
+    }
 
     /// Answers one connection per `(status, body)`, in order, and returns the
     /// base URL.
