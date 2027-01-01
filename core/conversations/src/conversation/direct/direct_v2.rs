@@ -39,12 +39,12 @@ impl DirectV2Convo {
         })
     }
 
-    /// See [`GroupV3Convo::init`].
-    pub(crate) fn init<S: ExternalServices>(
-        &self,
+    /// See [`GroupV3Convo::resume`].
+    pub(crate) fn resume<S: ExternalServices>(
+        &mut self,
         cx: &mut ServiceContext<S>,
     ) -> Result<(), ChatError> {
-        self.inner_group.init(cx)
+        self.inner_group.resume(cx)
     }
 }
 

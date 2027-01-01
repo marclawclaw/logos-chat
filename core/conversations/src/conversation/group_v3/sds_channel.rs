@@ -79,13 +79,18 @@ impl SdsChannel {
         })
     }
 
-    /// The channel [`Self::store`] last wrote into the group's scope.
+    /// The channel [`Self::store`] last wrote into the group's scope. Each message it holds back
+    /// waits the whole dependency timeout again: time spent closed is no wait, and SDS would drop
+    /// it on the first tick.
     pub(super) fn load<S: ExternalServices>(
         cx: &ServiceContext<S>,
         kv: ScopedKvStore<'_>,
         convo_id: &str,
     ) -> Result<Self, ChatError> {
-        let (start, state) = sds_store::load_channel(kv)?;
+        let (start, mut state) = sds_store::load_channel(kv)?;
+        for delivery in &mut state.pending_deliveries {
+            delivery.received_at_ms = now_ms(cx);
+        }
         let config = Self::config(cx, convo_id, start.clone());
         Ok(Self {
             channel: Channel::restore(config, ScopedLog::load(kv)?, state)

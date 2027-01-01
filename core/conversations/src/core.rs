@@ -792,15 +792,16 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     }
 
     /// Caches every listed conversation core can rebuild from the store. One whose type core cannot
-    /// load yet, or whose state the store does not hold, stays listed only.
+    /// load yet, or whose state is missing or unreadable, stays listed only, so it does not take the
+    /// others down with it.
     fn load_listed(&mut self) -> Result<(), ChatError> {
         for convo_id in self.list_all_conversations()? {
             match Self::load_convo(&mut self.services, &self.store, &convo_id, Rebuild::Open) {
                 Ok(ScopedConvo { namespace, convo }) => self.register_convo(namespace, convo)?,
-                Err(e @ (ChatError::UnsupportedConvoType(_) | ChatError::NoConvo(_))) => {
+                Err(e @ ChatError::Storage(_)) => return Err(e),
+                Err(e) => {
                     warn!(convo = %convo_id, error = %e, "listed, but not loaded");
                 }
-                Err(e) => return Err(e),
             }
         }
         Ok(())
@@ -839,9 +840,9 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             }
             GroupV3Convo::TYPE_NAME => {
                 let namespace = Namespace::new(GroupV3Convo::TYPE_NAME);
-                let convo = GroupV3Convo::load(&mut cx.for_convo(store, namespace, convo_id))?;
+                let mut convo = GroupV3Convo::load(&mut cx.for_convo(store, namespace, convo_id))?;
                 if rebuild == Rebuild::Open {
-                    convo.init(cx)?;
+                    convo.resume(cx)?;
                 }
                 Ok(ScopedConvo {
                     namespace,
@@ -850,9 +851,9 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             }
             DirectV2Convo::TYPE_NAME => {
                 let namespace = Namespace::new(DirectV2Convo::TYPE_NAME);
-                let convo = DirectV2Convo::load(&mut cx.for_convo(store, namespace, convo_id))?;
+                let mut convo = DirectV2Convo::load(&mut cx.for_convo(store, namespace, convo_id))?;
                 if rebuild == Rebuild::Open {
-                    convo.init(cx)?;
+                    convo.resume(cx)?;
                 }
                 Ok(ScopedConvo {
                     namespace,

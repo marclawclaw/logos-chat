@@ -17,7 +17,8 @@ use crate::conversation::mls_utils::EpochFingerprint;
 /// fingerprint for every member.
 pub(super) struct Timeout {
     timeout: Duration,
-    /// When the lowest deferred commit is due.
+    /// When the lowest deferred commit is due. `None` while commits are deferred means the wait
+    /// starts at the next check, see [`Self::start_over`].
     due: Option<Duration>,
     /// Commits deferred for the current epoch.
     deferred: BTreeSet<EpochFingerprint>,
@@ -55,6 +56,13 @@ impl Timeout {
         }
     }
 
+    /// Waits the whole timeout again for the commits already deferred. Time spent closed is no
+    /// wait: peers may have finalized another commit meanwhile, and this member hears of it only
+    /// once it is back.
+    pub(super) fn start_over(&mut self) {
+        self.due = None;
+    }
+
     /// Call for every commit deferred for the current epoch.
     pub(super) fn defer(&mut self, fingerprint: EpochFingerprint, now: Duration) {
         self.due.get_or_insert(now + self.timeout);
@@ -69,6 +77,9 @@ impl Timeout {
         epoch: u64,
         peers: &DebugState,
     ) -> Option<EpochFingerprint> {
+        if !self.deferred.is_empty() {
+            self.due.get_or_insert(now + self.timeout);
+        }
         let reported = self
             .deferred
             .iter()
@@ -83,5 +94,37 @@ impl Timeout {
         self.due = None;
         self.deferred.clear();
         Some(fingerprint)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(120);
+
+    fn commit(byte: u8) -> EpochFingerprint {
+        EpochFingerprint::try_from([byte; 7].as_slice()).unwrap()
+    }
+
+    /// Closed for an hour with a commit deferred: due on reopening only after the whole wait, and a
+    /// rival heard within it still wins.
+    #[test]
+    fn a_wait_started_over_leaves_time_to_hear_a_rival() {
+        let peers = DebugState::default();
+        let mut before = Timeout::new(WAIT);
+        before.defer(commit(2), Duration::ZERO);
+
+        let reopened = Duration::from_secs(3600);
+        let mut timeout = Timeout::restore(WAIT, before.stored());
+        timeout.start_over();
+        assert_eq!(timeout.finalized(reopened, 1, &peers), None);
+
+        timeout.defer(commit(1), reopened + WAIT / 2);
+        assert_eq!(timeout.finalized(reopened + WAIT / 2, 1, &peers), None);
+        assert_eq!(
+            timeout.finalized(reopened + WAIT, 1, &peers),
+            Some(commit(1))
+        );
     }
 }

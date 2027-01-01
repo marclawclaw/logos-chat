@@ -212,7 +212,7 @@ impl GroupV3Convo {
 
     /// Rebuilds the group from its scope, as its last transaction left it. Subscribes to nothing
     /// and arms no tick: a group reloaded in this process keeps both, and core starts one it opens
-    /// with [`Self::init`].
+    /// with [`Self::resume`].
     pub fn load<S: ExternalServices>(cx: &mut ConvoContext<'_, S>) -> Result<Self, ChatError> {
         cx.read(|cx| {
             let convo_id = cx.convo_id().to_string();
@@ -226,12 +226,13 @@ impl GroupV3Convo {
         })
     }
 
-    /// Subscribes to the group's address and arms its tick, once per process: a group replaced or
-    /// reloaded in it keeps both.
-    pub(crate) fn init<S: ExternalServices>(
-        &self,
+    /// Starts a group loaded after a restart: subscribes to its address, arms its tick, and starts
+    /// over the waits that ran while we were closed.
+    pub(crate) fn resume<S: ExternalServices>(
+        &mut self,
         cx: &mut ServiceContext<S>,
     ) -> Result<(), ChatError> {
+        self.data.finality.start_over();
         self.data.init(cx)
     }
 
@@ -548,6 +549,8 @@ fn forget_held_group(
 }
 
 impl GroupV3ConvoData {
+    /// Subscribes to the group's address and arms its tick, once per process: a group replaced or
+    /// reloaded in it keeps both.
     fn init<S: ExternalServices>(&self, cx: &mut ServiceContext<S>) -> Result<(), ChatError> {
         // Configure the delivery service to listen for the required delivery addresses.
         cx.ds
