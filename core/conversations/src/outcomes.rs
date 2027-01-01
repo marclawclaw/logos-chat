@@ -43,8 +43,8 @@ pub enum Observation {
         change: GroupChange,
         made: Result<(), ChangeFailure>,
     },
-    /// Another member's commit won over an invite of ours, so these were not added. Nothing tries
-    /// again.
+    /// Another member's commit won over an invite of ours, and since then only an admin may invite
+    /// these, so they were not added. Nothing tries again.
     InviteLost(Vec<Signer>),
     /// A re-add we asked for landed: we hold the group again, on the branch
     /// that answered.

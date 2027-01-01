@@ -6,6 +6,7 @@
 //  - A member commits only what its participant's role allows, see `roles`.
 //
 
+mod additions;
 mod beacons;
 mod changes;
 mod commits;
@@ -21,6 +22,7 @@ mod leave;
 mod past_epochs;
 mod payloads;
 mod readd;
+mod removals;
 mod roles;
 mod sds_channel;
 mod sds_fs;
@@ -61,7 +63,7 @@ use crate::conversation::{
     HasStatus, Identified, PayloadTag, Typed,
 };
 use crate::kv::ScopedKvStore;
-use crate::service_context::{ConvoContext, ServiceContext, TxContext};
+use crate::service_context::{ConvoContext, ReAddTarget, ServiceContext, TxContext};
 use crate::utils::{blake2b_hex, hash_size};
 use crate::{
     ChatError, ConvoMetadata, ConvoOutcome, DebugData, DeliveryInfo, DeliveryService,
@@ -71,6 +73,7 @@ use crate::{
 
 use super::mls_utils::{fetch_key_packages, member_diff, unique};
 
+use self::additions::WantedAdditions;
 use self::beacons::Beacons;
 use self::commits::DeferredCommit;
 use self::debug_data::DebugState;
@@ -78,6 +81,7 @@ use self::invitations::Invitations;
 use self::leave::{HeardLeave, Leaving};
 use self::past_epochs::PastEpochs;
 use self::payloads::EncryptedSdsMessage;
+use self::removals::{Revocations, WantedRemovals};
 use self::roles::Changes;
 use self::sds_channel::{MAX_GROUP_ID_LEN, SDS_TICK_INTERVAL, SdsChannel};
 use self::sds_fs::{ReliabilityKeys, WelcomeKeys};
@@ -208,7 +212,19 @@ impl GroupV3Convo {
             }
             if let Some(held) = &held {
                 forget_held_group(cx.kv, held, &data.mls_group)?;
-                data.changes = Replaced::read(cx.kv)?.changes;
+                let replaced = Replaced::read(cx.kv)?;
+                // Keep the removals and additions we asked for if a fork is why the group is
+                // replaced: the branch we join may lack them. Invited back after a removal, we
+                // start afresh.
+                if held.is_active() {
+                    let members: Vec<_> = held
+                        .members()
+                        .map(|member| SignerKey::from(member.signature_key.as_slice()))
+                        .collect();
+                    let own = cx.services.mls_identity.signer_key();
+                    (data.wanted_removals, data.additions) = replaced.wanted(own, &members);
+                }
+                data.changes = replaced.changes;
                 cx.services.readd_pending.remove(&data.convo_id);
                 info!(convo = %data.convo_id, "a Welcome replaced a group we held");
             }
@@ -345,6 +361,11 @@ struct GroupV3ConvoData {
     /// Commits what the roles forbid, as an altered client could.
     #[cfg(feature = "test-support")]
     ignores_roles: bool,
+    /// Removals we asked for.
+    wanted_removals: WantedRemovals,
+    /// Additions we asked for.
+    additions: WantedAdditions,
+    revocations: Revocations,
 }
 
 impl GroupV3ConvoData {
@@ -468,6 +489,9 @@ impl GroupV3ConvoData {
             leaves: Vec::new(),
             #[cfg(feature = "test-support")]
             ignores_roles: false,
+            wanted_removals: WantedRemovals::default(),
+            additions: WantedAdditions::default(),
+            revocations: Revocations::default(),
         })
     }
 }
@@ -479,7 +503,7 @@ const READD_WELCOME_WAIT: Duration = Duration::from_secs(360);
 
 /// A Welcome for a group we hold. Once we left it or were removed, any later
 /// Welcome adds us again: a Welcome for a group we don't hold is accepted from
-/// anyone too. Otherwise it is a re-add: accept it only while we wait for one,
+/// anyone too. Otherwise it is a re-add: accept it only while we wait for one or are forked,
 /// only from a member of that group who vouched for the branch we asked, and
 /// only past that branch's epoch.
 /// Not proof of descent: a member we still list could build a lookalike group.
@@ -504,20 +528,18 @@ fn held_group_to_replace<S: ExternalServices>(
         }
         return Ok(Some(held));
     }
-    let Some(target) = cx
-        .services
-        .readd_pending
-        .get(&hex::encode(group_id.as_slice()))
-    else {
-        return Err(ChatError::generic(
-            "a Welcome for a group we hold, and we did not ask to be re-added",
-        ));
+    let now = cx.services.clock.now();
+    let convo_id = hex::encode(group_id.as_slice());
+    let asked = cx.services.readd_pending.get(&convo_id);
+    let target = match asked.filter(|target| now <= target.until) {
+        Some(target) => target.clone(),
+        None => unasked_target(cx, &convo_id, group_id)?.ok_or_else(|| {
+            ChatError::generic(match asked {
+                Some(_) => "a Welcome for a re-add we stopped waiting for",
+                None => "a Welcome for a group we hold, and we did not ask to be re-added",
+            })
+        })?,
     };
-    if cx.services.clock.now() > target.until {
-        return Err(ChatError::generic(
-            "a Welcome for a re-add we stopped waiting for",
-        ));
-    }
     // Any old member could build a group under this id. Only one who vouched
     // for the branch we asked could be answering us, and its repair lands on
     // a later epoch.
@@ -539,6 +561,39 @@ fn held_group_to_replace<S: ExternalServices>(
         ));
     }
     Ok(Some(held))
+}
+
+/// Whom we would ask to re-add us now, if the group is split. A member who was invited as the group split
+/// is unknown to the other branch, so their request goes unanswered. Whoever invited them invites
+/// them again, unasked, once on that branch.
+fn unasked_target<S: ExternalServices>(
+    cx: &TxContext<'_, S>,
+    convo_id: &str,
+    group_id: &GroupId,
+) -> Result<Option<ReAddTarget>, ChatError> {
+    let Some(held) =
+        MlsGroup::load(&MlsAdapter::Convo(cx.kv), group_id).map_err(ChatError::generic)?
+    else {
+        return Ok(None);
+    };
+    let channel = SdsChannel::load(cx.services, cx.kv, convo_id)?;
+    let held = state_store::load(cx.services, cx.kv, held, channel)?.data;
+    if !held.should_ask() {
+        return Ok(None);
+    }
+    let Ok((to, vouchers)) = held.beacons.seal_target() else {
+        return Ok(None);
+    };
+    // While our side is as large, the others may come to us.
+    if vouchers.len() <= held.beacons.still_with_us(&vouchers) {
+        return Ok(None);
+    }
+    Ok(Some(ReAddTarget {
+        // The inviter may already vouch for the state the Welcome admits to.
+        epoch: to.epoch.saturating_sub(1),
+        vouchers,
+        until: cx.services.clock.now(),
+    }))
 }
 
 /// Drop what the new group, stored under the same id, did not overwrite.
@@ -875,6 +930,40 @@ where
                 data.send_again(cx.services.clock.now());
             }
             observations.extend(convo.state.advance(data, cx));
+
+            let due = data.due_removals(cx.services);
+            if !due.is_empty() {
+                let due: Vec<_> = due.iter().collect();
+                info!(convo = %data.convo_id, signers = due.len(), "removing members again, or after a revocation");
+                let sent = convo
+                    .state
+                    .dispatch(data, |state, data| state.remove_signer(data, cx, &due));
+                if let Err(e) = sent {
+                    warn!(convo = %data.convo_id, error = %e, "removal not sent, trying again");
+                }
+            }
+            let due = data.due_additions(cx.services);
+            if !due.is_empty() {
+                info!(convo = %data.convo_id, signers = due.len(), "adding members again");
+                let sent = convo
+                    .state
+                    .dispatch(data, |state, data| state.add_signer(data, cx, &due));
+                match sent {
+                    Ok(()) => data.additions.sent(),
+                    Err(
+                        e @ (ChatError::NotAnAdmin
+                        | ChatError::InviteNeedsAdmin
+                        | ChatError::LastAdmin),
+                    ) => {
+                        warn!(convo = %data.convo_id, error = %e, "giving up on adding members");
+                        observations.push(data.give_up_additions(&due));
+                    }
+                    Err(e) => {
+                        warn!(convo = %data.convo_id, error = %e, "addition not sent, trying again");
+                        data.additions.failed(cx.services.clock.now());
+                    }
+                }
+            }
 
             let mut outcome = ConvoOutcome {
                 observations,

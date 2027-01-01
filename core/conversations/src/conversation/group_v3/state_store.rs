@@ -8,12 +8,14 @@ use openmls::group::MlsGroup;
 use openmls::prelude::tls_codec::{DeserializeBytes as _, Serialize as _};
 use serde::{Deserialize, Serialize};
 
+use crate::SignerKey;
 use crate::conversation::mls_utils::EpochFingerprint;
 use crate::conversation::{ConvoStatus, MessageId};
 use crate::kv::ScopedKvStore;
 use crate::service_context::ServiceContext;
 use crate::{ChatError, ExternalServices, GroupChange, IdentityProvider as _};
 
+use super::additions::{StoredAdditions, WantedAdditions};
 use super::beacons::{Beacons, StoredBeacons};
 use super::commits::DeferredCommit;
 use super::debug_data::DebugState;
@@ -21,6 +23,7 @@ use super::finality::{StoredTimeout, Timeout};
 use super::invitations::Invitations;
 use super::leave::{HeardLeave, Leaving};
 use super::past_epochs::PastEpochs;
+use super::removals::{Revocations, StoredRemovals, WantedRemovals};
 use super::sds_channel::SdsChannel;
 use super::state::Gv3States;
 use super::sync_state::{GroupSyncState, StoredSyncState};
@@ -46,6 +49,8 @@ struct StateOut<'a> {
     refused: &'a VecDeque<(Vec<u8>, u64)>,
     leaving: Option<&'a Leaving>,
     leaves: &'a [HeardLeave],
+    wanted_removals: StoredRemovals,
+    additions: StoredAdditions,
 }
 
 /// The group's state as [`load`] reads it back.
@@ -74,6 +79,11 @@ struct StateIn {
     leaving: Option<Leaving>,
     #[serde(default)]
     leaves: Vec<HeardLeave>,
+    /// Missing in what was stored before removals were remembered.
+    #[serde(default)]
+    wanted_removals: StoredRemovals,
+    #[serde(default)]
+    additions: StoredAdditions,
 }
 
 /// An MLS message as it travels, without the framing that names its kind.
@@ -106,6 +116,8 @@ pub(super) fn store(kv: ScopedKvStore<'_>, group: &GroupV3Convo) -> Result<(), C
         refused: &data.refused,
         leaving: data.leaving.as_ref(),
         leaves: &data.leaves,
+        wanted_removals: data.wanted_removals.stored(),
+        additions: data.additions.stored(),
     };
     let bytes = serde_json::to_vec(&state).map_err(ChatError::generic)?;
     Ok(kv.put(STATE_KEY, &bytes)?)
@@ -119,6 +131,11 @@ pub(super) struct Replaced {
     pub changes: Vec<GroupChange>,
     #[serde(default)]
     leaving: Option<Leaving>,
+    #[serde(default)]
+    wanted_removals: StoredRemovals,
+    #[serde(default)]
+    additions: StoredAdditions,
+    sync: Option<StoredSyncState>,
 }
 
 impl Replaced {
@@ -132,6 +149,22 @@ impl Replaced {
 
     pub(super) fn has_left(&self) -> bool {
         self.leaving.is_some()
+    }
+
+    /// The removals and the additions it asked for, as far as they still have to happen on the
+    /// branch we move to. `own` and `members` were in it.
+    pub(super) fn wanted(
+        &self,
+        own: &SignerKey,
+        members: &[SignerKey],
+    ) -> (WantedRemovals, WantedAdditions) {
+        let sync = self.sync.clone();
+        let shared = sync
+            .and_then(|sync| GroupSyncState::restore(own.clone(), sync).last_shared_epoch(members));
+        (
+            WantedRemovals::restore(self.wanted_removals.clone()),
+            WantedAdditions::restore(self.additions.clone()).carried_over(shared),
+        )
     }
 }
 
@@ -177,6 +210,9 @@ pub(super) fn load<S: ExternalServices>(
         leaves: state.leaves,
         #[cfg(feature = "test-support")]
         ignores_roles: false,
+        wanted_removals: WantedRemovals::restore(state.wanted_removals),
+        additions: WantedAdditions::restore(state.additions),
+        revocations: Revocations::default(),
     };
     Ok(GroupV3Convo {
         data,

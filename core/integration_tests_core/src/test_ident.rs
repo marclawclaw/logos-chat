@@ -48,7 +48,7 @@ impl IdentityProvider for TestIdent {
     }
 }
 
-/// Accepts every identifier without checking it, and resolves an account to
+/// Accepts every identifier that wasn't [revoked](Self::revoke), and resolves an account to
 /// the signers [registered](Self::register) under it. An account nobody
 /// registered does not resolve.
 ///
@@ -57,6 +57,7 @@ impl IdentityProvider for TestIdent {
 #[derive(Debug, Clone, Default)]
 pub struct AcceptAllAuth {
     signers: Arc<Mutex<HashMap<ParticipantId, Vec<SignerKey>>>>,
+    revoked: Arc<Mutex<Vec<SignerKey>>>,
 }
 
 impl AcceptAllAuth {
@@ -75,6 +76,11 @@ impl AcceptAllAuth {
             .or_default()
             .push(signer);
     }
+
+    /// Withdraws `signer`, as its account would for a stolen device.
+    pub fn revoke(&self, signer: SignerKey) {
+        self.revoked.lock().unwrap().push(signer);
+    }
 }
 
 impl libchat::AuthService for AcceptAllAuth {
@@ -82,9 +88,12 @@ impl libchat::AuthService for AcceptAllAuth {
 
     fn validate_signer(
         &self,
-        _signer: SignerKey,
+        signer: SignerKey,
         _participant_id: libchat::ParticipantId,
     ) -> Result<libchat::AuthResult, Self::Error> {
+        if self.revoked.lock().unwrap().contains(&signer) {
+            return Ok(libchat::AuthResult::Revoked);
+        }
         Ok(libchat::AuthResult::Valid)
     }
 

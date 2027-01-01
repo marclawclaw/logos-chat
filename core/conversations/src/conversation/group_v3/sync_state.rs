@@ -79,7 +79,7 @@ struct WitnessedEpochData {
 }
 
 /// What [`GroupSyncState`] keeps across a restart: all of it but our key.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct StoredSyncState {
     local_epoch: u64,
     local: VecDeque<EpochFingerprint>,
@@ -164,6 +164,19 @@ impl GroupSyncState {
             return false;
         };
         histories.iter().any(|history| history.differs(own))
+    }
+
+    /// The latest epoch at which we were in the same state as one of `signer_keys` who is on another
+    /// branch now.
+    pub(crate) fn last_shared_epoch(&self, signer_keys: &[SignerKey]) -> Option<u64> {
+        let histories = self.signer_epoch_histories(signer_keys);
+        let own = histories.iter().find(|h| *h.signer_key == self.own)?;
+        let others = histories.iter().filter(|history| history.differs(own));
+        others
+            .flat_map(|other| other.epoch_history.iter())
+            .filter(|(epoch, theirs)| own.epoch_history.get(epoch) == Some(theirs))
+            .map(|(epoch, _)| *epoch)
+            .max()
     }
 
     /// Our own `SyncStatus`.

@@ -1,0 +1,9 @@
+# Mistakes that self-test makes in a copy of the code: name, scenario, rule that must break, file, sed script.
+removing does nothing	remove	removal-undone	core/conversations/src/conversation/group_v3/state/defaults.rs	s/^    if leaves.is_empty() {/    if !leaves.is_empty() { return Ok(StateUpdate::stay(())); }\n&/
+every message is taken for the founder's	remove	wrong-author	core/conversations/src/conversation/group_v3/handlers.rs	s/Sender::Member(index) => self.mls_group.member_at(\*index)/Sender::Member(_) => self.mls_group.member_at(openmls::prelude::LeafNodeIndex::new(0))/
+the text also goes out unencrypted	add	plain-text	core/conversations/src/conversation/group_v3/state/defaults.rs	s/^    let frame = Frame::from_content(content);/    let _ = crate::DeliveryService::publish(\&mut cx.services.ds, crate::AddressedEnvelope { delivery_address: String::new(), data: content.to_vec() });\n&/
+the member list leaves out a fourth member	add	read-by-unlisted	core/conversations/src/core.rs	s/\.filter_map(|member| member.require_valid(auth))/&.take(3)/
+a removal that lost is not sent again	remove-while-another-adds	removal-undone	core/conversations/src/conversation/group_v3/state/defaults.rs	/data.want_removed(signers);/d
+nobody removes a revoked device	revoke	revoked-one-stays-in	core/conversations/src/conversation/group_v3/removals.rs	s/== AuthStatus::Revoked/== AuthStatus::Invalid/
+people can write to a revoked device	revoke-in-a-direct-chat	read-by-unlisted	core/conversations/src/core.rs	s/== AuthStatus::Revoked/== AuthStatus::Unknown/
+nobody removes a member who left	leave-while-another-adds	leaver-stays-in	core/conversations/src/conversation/group_v3/leave.rs	s/^        if self\.leaves\.is_empty() {/        if true {/

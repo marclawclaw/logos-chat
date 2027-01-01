@@ -189,7 +189,7 @@ impl<'a, S: ExternalServices> TxContext<'a, S> {
 }
 
 /// The branch a re-add request was sealed to.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ReAddTarget {
     pub epoch: u64,
     /// Leaf signature keys of the members who vouched for it.

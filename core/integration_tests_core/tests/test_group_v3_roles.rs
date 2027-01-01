@@ -134,10 +134,9 @@ fn a_rename_reaches_everybody() {
     assert!(h.client(MIRA).group_roles(&convo).unwrap().is_enforced);
 }
 
-/// Whichever commit wins, the rename happens, and Raya learns if her invite did not.
+/// Whichever commit wins, both changes happen in the end.
 #[test]
 fn a_rename_and_an_invite_at_once_both_end_somewhere() {
-    let mut lost = 0;
     for _ in 0..8 {
         let (mut h, convo) = group();
         let mira = h.mira().account();
@@ -159,11 +158,35 @@ fn a_rename_and_an_invite_at_once_both_end_somewhere() {
             .client(RAYA)
             .observations(&convo)
             .any(|o| matches!(o, Observation::InviteLost(who) if who[0].participant_id == mira));
-        assert_ne!(has_lost, h.client(MIRA).convo_count() == 1);
-        lost += usize::from(has_lost);
-        hear_each_other(&mut h, &convo, &[SARO, RAYA, PAX]);
+        assert!(!has_lost);
+        hear_each_other(&mut h, &convo, &[SARO, RAYA, PAX, MIRA]);
     }
-    println!("the invite lost {lost} of 8");
+}
+
+/// Raya invites as Saro leaves invites to the admins. If hers loses it can't be made again, and she
+/// learns that.
+#[test]
+fn an_invite_the_roles_forbid_by_now_is_given_up() {
+    for _ in 0..8 {
+        let (mut h, convo) = group();
+        let mira = h.mira().account();
+        h.saro()
+            .group_change(&convo, GroupChange::InvitePolicy(InvitePolicy::Admins))
+            .unwrap();
+        h.raya()
+            .group_add_participants(&convo, std::slice::from_ref(&mira))
+            .unwrap();
+        settle(&mut h);
+        settle(&mut h);
+
+        let lost = h
+            .client(RAYA)
+            .observations(&convo)
+            .filter(|o| matches!(o, Observation::InviteLost(who) if who[0].participant_id == mira))
+            .count();
+        let joined = h.client(MIRA).convo_count();
+        assert_eq!(lost + joined, 1, "lost {lost}, joined {joined}");
+    }
 }
 
 #[test]

@@ -416,3 +416,17 @@ fn the_same_text_after_a_restart_is_another_message() {
     assert_ne!(before, after);
     harness.process_until(|h| h.raya().received_messages().len() == 2);
 }
+
+/// The members of a direct conversation never change, so a revoked device could read on.
+#[test]
+fn a_revoked_device_is_not_written_to() {
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let raya = harness.raya().account();
+    let convo_id = harness.saro().create_direct_convo_v1(raya).unwrap();
+    harness.process_until_label("Raya join", |h| h.raya().convo_count() == 1);
+
+    let raya_key = harness.raya().signer_key();
+    harness.auth().revoke(raya_key);
+    let err = harness.saro().send_content(&convo_id, b"hi").unwrap_err();
+    assert!(matches!(err, ChatError::RevokedMember(_)), "{err:?}");
+}

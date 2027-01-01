@@ -95,7 +95,9 @@ fn a_member_back_with_a_commit_pending_does_not_fork() {
     h.saro().group_add_participants(&convo, &pax).unwrap();
     h.close(SARO);
     let_time_pass(&mut h);
-    assert_eq!(member_count(&mut h, RAYA, &convo), 3);
+    // Hers won, or Saro's did and she made hers again after it. Pax gets his invite from Saro.
+    assert_eq!(h.mira().convo_count(), 1);
+    assert!([3, 4].contains(&member_count(&mut h, RAYA, &convo)));
     h.raya().send_content(&convo, b"who is in?").unwrap();
     h.restart(SARO);
 
@@ -110,6 +112,11 @@ fn a_member_back_with_a_commit_pending_does_not_fork() {
         h.raya().group_signers(&convo).unwrap()
     );
     saro_and_raya_hear_each_other(&mut h, &convo);
+    h.process_until_within("both are in", Duration::from_mins(10), |h| {
+        h.pax().convo_count() == 1
+            && member_count(h, SARO, &convo) == 4
+            && member_count(h, RAYA, &convo) == 4
+    });
 }
 
 /// Raya closes for an hour holding m2 back until m1 arrives. She still has it when it does.

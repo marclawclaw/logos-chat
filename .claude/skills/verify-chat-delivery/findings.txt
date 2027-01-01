@@ -1,0 +1,2 @@
+# Scenario, broken rule, number of the finding in SKILL.md.
+direct-on-a-lossy-network   out-of-order           1
