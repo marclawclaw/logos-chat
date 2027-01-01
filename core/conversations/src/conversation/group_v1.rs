@@ -9,15 +9,18 @@ use openmls::prelude::tls_codec::Deserialize;
 use openmls::prelude::*;
 use prost::Message as _;
 use std::collections::{HashSet, VecDeque};
+use std::time::Duration;
 use tracing::{debug, warn};
 
 use crate::conversation::mls_groups::group_id_for;
 use crate::conversation::mls_storage::{KeyPackages, MlsAdapter};
+use crate::conversation::unacked::Unacked;
 use crate::conversation::{ConversationIdRef, MessageId};
 use crate::identity::{Signer, SignerKey, SignerRef};
 use crate::inbox_v2::create_invite;
 use crate::service_context::{ConvoContext, ExternalServices, ServiceContext, TxContext};
 use crate::service_traits::AuthService;
+use crate::service_traits::WakeupService;
 use openmls_traits::crypto::OpenMlsCrypto;
 
 use crate::types::{ConvoMetadata, DebugData};
@@ -43,6 +46,10 @@ pub struct GroupV1Convo {
     convo_id: String,
     // Cache outbound message Id's to filter out re-entrant messages
     outbound_msgs: VecDeque<String>,
+    /// What we sent that somebody may still lack.
+    unacked: Unacked,
+    /// When the wakeups we asked for come, soonest first.
+    wakeups: Vec<Duration>,
 }
 
 impl std::fmt::Debug for GroupV1Convo {
@@ -61,12 +68,13 @@ impl GroupV1Convo {
         cx: &mut ConvoContext<'_, S>,
         members: &[SignerKey],
     ) -> Result<Self, ChatError> {
-        let (convo, frames) = cx.transaction(|cx| {
+        let (mut convo, frames) = cx.transaction(|cx| {
             let mut convo = Self::new(cx)?;
             let frames = convo.add(cx, members)?;
             Ok((convo, frames))
         })?;
         Self::publish(cx.services, frames)?;
+        convo.ask_for_wakeup(cx.services);
         Ok(convo)
     }
 
@@ -88,6 +96,8 @@ impl GroupV1Convo {
             mls_group,
             convo_id,
             outbound_msgs: VecDeque::new(),
+            unacked: Unacked::default(),
+            wakeups: Vec::new(),
         })
     }
 
@@ -128,6 +138,8 @@ impl GroupV1Convo {
                 mls_group,
                 convo_id,
                 outbound_msgs: VecDeque::new(),
+                unacked: Unacked::default(),
+                wakeups: Vec::new(),
             })
         })
     }
@@ -142,11 +154,15 @@ impl GroupV1Convo {
 
             Self::subscribe(&mut cx.services.ds, &convo_id)?;
 
-            Ok(GroupV1Convo {
+            let mut convo = GroupV1Convo {
                 mls_group,
                 convo_id,
                 outbound_msgs: VecDeque::new(),
-            })
+                unacked: Unacked::load(cx.kv)?,
+                wakeups: Vec::new(),
+            };
+            convo.ask_for_wakeup(cx.services);
+            Ok(convo)
         })
     }
 
@@ -308,10 +324,15 @@ impl GroupV1Convo {
             .map_err(ChatError::generic)?;
 
         // TODO: (P3) Evaluate privacy/performance implications of an aggregated Welcome for multiple users
-        let mut frames = members
-            .into_iter()
-            .map(|signer| create_invite(signer, &welcome))
-            .collect::<Result<Vec<_>, _>>()?;
+        let now = cx.services.clock.now();
+        let mut frames = Vec::with_capacity(members.len() + 1);
+        for signer in members {
+            let invite = create_invite(signer, &welcome)?;
+            self.unacked
+                .invitation_sent(invite.clone(), signer.as_bytes(), now);
+            frames.push(invite);
+        }
+        self.unacked.store(cx.kv)?;
         frames.push(self.envelope(commit.to_bytes()?));
         Ok(frames)
     }
@@ -335,8 +356,22 @@ impl GroupV1Convo {
             .create_message(&cx.mls(), &cx.services.mls_identity, &wire)
             .map_err(ChatError::generic)?;
 
-        let msg_bytes = mls_message_out.to_bytes()?;
-        Ok((reliable.message_id, self.envelope(msg_bytes)))
+        let envelope = self.envelope(mls_message_out.to_bytes()?);
+        let own = cx.services.mls_identity.signer_key();
+        let receivers = self
+            .mls_group
+            .members()
+            .map(|member| member.signature_key)
+            .filter(|key| key != own.as_bytes())
+            .collect();
+        self.unacked.message_sent(
+            reliable.message_id.clone(),
+            envelope.clone(),
+            receivers,
+            cx.services.clock.now(),
+        );
+        self.unacked.store(cx.kv)?;
+        Ok((reliable.message_id, envelope))
     }
 
     /// Wraps an MLS message for the delivery service, and remembers it so its echo is dropped.
@@ -358,6 +393,18 @@ impl GroupV1Convo {
             },
         };
         aep.into_envelope(self.convo_id.clone())
+    }
+
+    /// Asks to be woken when the next copy is due, unless a wakeup comes before that anyway.
+    fn ask_for_wakeup<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
+        let now = cx.clock.now();
+        let Some(wait) = self.unacked.next_in(now) else {
+            return;
+        };
+        if self.wakeups.first().is_none_or(|at| now + wait < *at) {
+            self.wakeups.insert(0, now + wait);
+            cx.wakeup_service.wakeup_in(wait, self.convo_id.clone());
+        }
     }
 
     /// Publishes frames whose state has landed.
@@ -405,7 +452,15 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
         content: &[u8],
     ) -> Result<MessageId, ChatError> {
         let (message_id, frame) = cx.transaction(|cx| self.seal_message(content, cx))?;
-        Self::publish(cx.services, [frame])?;
+        if let Err(e) = Self::publish(cx.services, [frame]) {
+            // The caller hears that it failed, and may send it anew.
+            cx.transaction(|cx| {
+                self.unacked.forget(&message_id);
+                self.unacked.store(cx.kv)
+            })?;
+            return Err(e);
+        }
+        self.ask_for_wakeup(cx.services);
         Ok(message_id)
     }
 
@@ -480,6 +535,13 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
                         return Ok(ConvoOutcome::empty(self.id().to_string()));
                     };
                     cx.services.causal.on_receive(&self.convo_id, &reliable);
+                    if let Some(leaf) = &sender {
+                        let seen = reliable.causal_history.iter();
+                        let seen = seen.map(|entry| entry.message_id.as_str());
+                        if self.unacked.heard(&leaf.signature_key, seen) {
+                            self.unacked.store(cx.kv)?;
+                        }
+                    }
                     sender
                         .map(|leaf| {
                             Signer::from_leaf(
@@ -512,7 +574,27 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
         })
     }
 
-    fn wakeup(&mut self, _: &mut ConvoContext<'_, S>) -> Result<ConvoOutcome, ChatError> {
+    /// Sends again what nobody is known to have received. Best effort: it waits for its next turn
+    /// if the network refuses it.
+    fn wakeup(&mut self, cx: &mut ConvoContext<'_, S>) -> Result<ConvoOutcome, ChatError> {
+        if !self.wakeups.is_empty() {
+            self.wakeups.remove(0);
+        }
+        let now = cx.services.clock.now();
+        if self.mls_group.is_active()
+            && self.unacked.next_in(now).is_some_and(|wait| wait.is_zero())
+        {
+            let due = cx.transaction(|cx| {
+                let due = self.unacked.take_due(now);
+                self.unacked.store(cx.kv)?;
+                Ok(due)
+            })?;
+            debug!(convo = %self.convo_id, payloads = due.len(), "sending again what nobody acknowledged");
+            if let Err(e) = Self::publish(cx.services, due) {
+                warn!(convo = %self.convo_id, error = %e, "could not send again");
+            }
+        }
+        self.ask_for_wakeup(cx.services);
         Ok(ConvoOutcome::empty(self.id().to_string()))
     }
 
@@ -535,7 +617,9 @@ impl<S: ExternalServices> GroupConvo<S> for GroupV1Convo {
         members: &[SignerKey],
     ) -> Result<(), ChatError> {
         let frames = cx.transaction(|cx| self.add(cx, members))?;
-        Self::publish(cx.services, frames)
+        let published = Self::publish(cx.services, frames);
+        self.ask_for_wakeup(cx.services);
+        published
     }
 
     /// Commits the removal in-call, the mirror of `add_member`: the named

@@ -7,6 +7,7 @@ pub(crate) mod mls_groups;
 pub(crate) mod mls_storage;
 pub(crate) mod mls_trace;
 mod mls_utils;
+mod unacked;
 
 pub use crate::errors::ChatError;
 use crate::identity::{Signer, SignerKey, SignerRef};

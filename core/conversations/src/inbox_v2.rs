@@ -5,14 +5,16 @@ use crate::conversation::mls_storage::{KeyPackages, MlsAdapter};
 use crate::errors::SendError;
 use crate::kv::KvTransaction;
 use crate::storage::{KvStore, Namespace};
+use blake2::digest::consts::U32;
+use blake2::{Blake2b, Digest};
 use chat_proto::logoschat::envelope::EnvelopeV1;
 use de_mls::protos::de_mls::messages::v1::MemberWelcome;
 use openmls::prelude::tls_codec::Serialize;
 use openmls::prelude::*;
 use prost::{Message, Oneof};
 use sds::StartPoint;
-use tracing::info;
 use tracing::instrument;
+use tracing::{debug, info};
 
 pub use identity::MlsIdentityProvider;
 pub(crate) use mls_provider::MlsEphemeralPqProvider;
@@ -26,7 +28,7 @@ use crate::conversation::mls_extensions::GROUP_METADATA_EXTENSION_TYPE;
 use crate::conversation::mls_groups::convo_id_for;
 use crate::conversation::{GroupConvo, GroupV3Convo};
 use crate::outcomes::ConversationClass;
-use crate::service_context::{ExternalServices, ServiceContext};
+use crate::service_context::{ConvoContext, ExternalServices, ServiceContext};
 use crate::utils::{blake2b_hex, hash_size};
 use crate::{AddressedEnvelope, IdentityProvider, SignerRef};
 
@@ -34,7 +36,7 @@ pub(crate) const CIPHER_SUITE: Ciphersuite =
     Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
 
 // Define unique Identifiers derivations used in InboxV2
-fn delivery_address_for(signer: SignerRef) -> String {
+pub(crate) fn delivery_address_for(signer: SignerRef) -> String {
     let id = signer.to_string();
     blake2b_hex::<hash_size::DeliveryAddr>(&["InboxV2|", "delivery_address|", &id])
 }
@@ -110,6 +112,29 @@ pub fn create_invite_v3(
         delivery_address: delivery_address_for(signer),
         data: envelope.encode_to_vec(),
     })
+}
+
+/// Under which key a conversation keeps the digest of the Welcome that let us in. An inviter who
+/// hasn't heard from us sends it again, which is no error.
+const JOINED_BY: &[u8] = b"joined_by";
+
+fn welcome_digest(welcome: &[u8]) -> Vec<u8> {
+    Blake2b::<U32>::digest(welcome).to_vec()
+}
+
+/// Whether the conversation `cx` is bound to is one this Welcome let us into.
+fn joined_by<S: ExternalServices>(
+    cx: &mut ConvoContext<'_, S>,
+    digest: &[u8],
+) -> Result<bool, ChatError> {
+    cx.read(|cx| Ok(cx.kv.get(JOINED_BY)?.as_deref() == Some(digest)))
+}
+
+fn remember_welcome<S: ExternalServices>(
+    cx: &mut ConvoContext<'_, S>,
+    digest: &[u8],
+) -> Result<(), ChatError> {
+    cx.transaction(|cx| Ok(cx.kv.put(JOINED_BY, digest)?))
 }
 
 /// A conversation an InboxV2 invite admitted this installation to.
@@ -214,7 +239,10 @@ impl InboxV2 {
 
         match payload {
             InviteType::GroupV1(inv) => {
-                let convo = self.handle_heavy_invite(service_ctx, store, admit, inv)?;
+                let Some(convo) = self.handle_heavy_invite(service_ctx, store, held, admit, inv)?
+                else {
+                    return Ok(None);
+                };
                 Ok(Some(Joined {
                     convo: Box::new(convo),
                     class: ConversationClass::Dm,
@@ -250,6 +278,16 @@ impl InboxV2 {
                 let convo_id = convo_id_for(processed.unverified_group_info().group_id());
                 // A conversation core holds keeps its namespace, and the welcome must replace it.
                 let held = held(&convo_id);
+                let digest = welcome_digest(&invite.welcome_bytes);
+                if let Some(namespace) = held
+                    && joined_by(
+                        &mut service_ctx.for_convo(store, namespace, &convo_id),
+                        &digest,
+                    )?
+                {
+                    debug!(convo = %convo_id, "ignoring a repeated invitation");
+                    return Ok(None);
+                }
                 let replaces = held.is_some();
                 let namespace = held.unwrap_or(Namespace::new(GroupV3Convo::TYPE_NAME));
                 let mut cx = service_ctx.for_convo(store, namespace, &convo_id);
@@ -259,6 +297,7 @@ impl InboxV2 {
                     cx = cx.recording(GroupV3Convo::TYPE_NAME);
                 }
                 let convo = GroupV3Convo::new_from_welcome(&mut cx, processed, start, replaces)?;
+                remember_welcome(&mut cx, &digest)?;
                 let class = if convo.is_direct() {
                     ConversationClass::Dm
                 } else {
@@ -295,9 +334,10 @@ impl InboxV2 {
         &self,
         cx: &mut ServiceContext<S>,
         store: &S::CS,
+        held: &dyn Fn(&str) -> Option<Namespace>,
         admit: &dyn Fn(&str) -> Result<(), ChatError>,
         invite: GroupV1HeavyInvite,
-    ) -> Result<GroupV1Convo, ChatError> {
+    ) -> Result<Option<GroupV1Convo>, ChatError> {
         let (msg_in, _rest) = MlsMessageIn::tls_deserialize_bytes(invite.welcome_bytes.as_slice())?;
 
         let MlsMessageBodyIn::Welcome(welcome) = msg_in.extract() else {
@@ -311,12 +351,21 @@ impl InboxV2 {
             GroupV1Convo::process_welcome(cx, key_packages, welcome)
         })?;
         let convo_id = convo_id_for(processed.unverified_group_info().group_id());
+        let digest = welcome_digest(&invite.welcome_bytes);
+        if let Some(namespace) = held(&convo_id)
+            && joined_by(&mut cx.for_convo(store, namespace, &convo_id), &digest)?
+        {
+            debug!(convo = %convo_id, "ignoring a repeated invitation");
+            return Ok(None);
+        }
         admit(&convo_id)?;
         let namespace = Namespace::new(GroupV1Convo::TYPE_NAME);
         let mut cx = cx
             .for_convo(store, namespace, &convo_id)
             .recording(GroupV1Convo::TYPE_NAME);
-        GroupV1Convo::new_from_welcome(&mut cx, processed)
+        let convo = GroupV1Convo::new_from_welcome(&mut cx, processed)?;
+        remember_welcome(&mut cx, &digest)?;
+        Ok(Some(convo))
     }
 
     pub(crate) fn parse_heavy_welcome(welcome_bytes: &[u8]) -> Result<Welcome, ChatError> {
