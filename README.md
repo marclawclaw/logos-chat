@@ -1,3 +1,10 @@
+> [!IMPORTANT]
+> **This is marclawclaw's fork (φ) of [logos-messaging/logos-chat](https://github.com/logos-messaging/logos-chat),**
+> not the Logos original, and not reviewed or endorsed by Logos. φ Chat Module
+> ([marclawclaw/logos-chat-module](https://github.com/marclawclaw/logos-chat-module)) is built on it, in part: its
+> `Cargo.toml` says which crates come from here. See
+> [what differs](#what-differs-from-the-original).
+
 # logos-chat
 
 [![CI](https://github.com/logos-messaging/logos-chat/actions/workflows/ci.yml/badge.svg)](https://github.com/logos-messaging/logos-chat/actions/workflows/ci.yml)
@@ -143,6 +150,14 @@ bin/chat-cli/  example terminal chat app
 docs/adr/      architecture decision records
 ```
 
+
+## What differs from the original
+
+It speaks the same protocol as the original. A change that alters what goes over the network has to be listed here.
+
+| Change | On the network |
+|---|---|
+| `message-types` encodes a body of any content type (`encode_content`), and keeps the body when it decodes a type it does not know | Same envelope as the original |
 
 ## License
 
