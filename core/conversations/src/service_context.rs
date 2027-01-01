@@ -73,14 +73,14 @@ pub(crate) struct ServiceContext<S: ExternalServices> {
 impl<S: ExternalServices> ServiceContext<S> {
     /// Bundles the given services with the state a core starts with.
     pub(crate) fn new(
-        delivery: S::DS,
+        ds: TrackedDelivery<S::DS>,
         registry: S::RS,
         mls_identity: MlsIdentityProvider<S::IP>,
         auth: S::AS,
         wakeup_service: S::WS,
     ) -> Result<Self, ChatError> {
         Ok(Self {
-            ds: TrackedDelivery::new(delivery),
+            ds,
             registry,
             mls_identity,
             auth,

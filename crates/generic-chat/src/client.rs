@@ -125,7 +125,16 @@ where
         let wakeup_service = ThreadedWakeupService::new(wakeup_tx);
         let account = installation.account().to_string();
         let mut core =
-            Core::new_with_name(installation, auth, transport, reg, wakeup_service, storage)?;
+            Core::new_from_store(installation, auth, transport, reg, wakeup_service, storage)?;
+        let has_earlier_key_package = core.has_key_package()?;
+        if let Err(e) = core.register_keypackage() {
+            if !has_earlier_key_package {
+                return Err(e.into());
+            }
+            // So that a client reopens while its registry is out of reach. Peers can still invite
+            // it with the key package an earlier run registered.
+            tracing::warn!(error = %e, "could not register a new key package");
+        }
         if let Some(config) = group_v2 {
             core.set_group_v2_config(config);
         }
@@ -182,6 +191,18 @@ where
     /// Returns the installation name (identity label) of this client.
     pub fn installation_name(&self) -> String {
         self.core.lock().signer_key().to_string()
+    }
+
+    /// Every delivery address this client is subscribed to, sorted: its inbox, where invites come,
+    /// and one for each conversation.
+    ///
+    /// The transport hears only what is published from here on. To read what was published while
+    /// the client was closed, query a store for these addresses and hand each payload to the
+    /// inbound stream. A repeated message is ignored, and a repeated invite only reported as an
+    /// [`Event::InboundError`]. A new invite adds its conversation's address,
+    /// so ask again after [`Event::ConversationStarted`].
+    pub fn delivery_addresses(&self) -> Vec<String> {
+        self.core.lock().delivery_addresses()
     }
 
     // Creates a conversation between two Accounts.

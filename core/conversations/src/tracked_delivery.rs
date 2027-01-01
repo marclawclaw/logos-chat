@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::DeliveryService;
 use crate::types::{AddressedEnvelope, DeliveryMsgId, PublishReceipt, PublishedId};
@@ -11,6 +11,7 @@ use crate::types::{AddressedEnvelope, DeliveryMsgId, PublishReceipt, PublishedId
 pub struct TrackedDelivery<T: DeliveryService> {
     inner: T,
     pending: HashMap<PublishReceipt, TrackedMessage>,
+    subscribed: BTreeSet<String>,
 }
 
 /// The message a payload carries, kept until the service reports the payload's id.
@@ -25,7 +26,13 @@ impl<T: DeliveryService> TrackedDelivery<T> {
         Self {
             inner,
             pending: HashMap::new(),
+            subscribed: BTreeSet::new(),
         }
+    }
+
+    /// Every delivery address subscribed to, sorted.
+    pub fn subscribed(&self) -> impl Iterator<Item = &str> {
+        self.subscribed.iter().map(String::as_str)
     }
 
     pub fn get_mut(&mut self) -> &mut T {
@@ -68,7 +75,9 @@ impl<T: DeliveryService> DeliveryService for TrackedDelivery<T> {
     }
 
     fn subscribe(&mut self, delivery_address: &str) -> Result<(), Self::Error> {
-        self.inner.subscribe(delivery_address)
+        self.inner.subscribe(delivery_address)?;
+        self.subscribed.insert(delivery_address.to_owned());
+        Ok(())
     }
 
     fn fetch_messages(

@@ -172,6 +172,12 @@ impl InboxV2 {
         Ok(())
     }
 
+    /// Whether `store` holds a key package of this installation's signer.
+    pub fn has_key_package(&self, store: &impl KvStore) -> Result<bool, ChatError> {
+        let tx = KvTransaction::begin(store)?;
+        Ok(self.key_packages(&tx).any()?)
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }

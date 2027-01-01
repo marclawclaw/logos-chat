@@ -11,7 +11,7 @@ use crate::kv::KvTransaction;
 use crate::service_context::{ConvoContext, ExternalServices, ServiceContext};
 use crate::service_traits::AuthService;
 use crate::storage::Namespace;
-use crate::tracked_delivery::TrackedMessage;
+use crate::tracked_delivery::{TrackedDelivery, TrackedMessage};
 use crate::types::{ConvoMetadata, DebugData};
 use crate::{
     Clock, DeliveryInfo, DeliveryService, GroupV2Config, IdentityProvider, KvStore, Observation,
@@ -105,11 +105,12 @@ where
     fn assemble(
         ident: IP,
         auth: AS,
-        mut delivery: DS,
+        delivery: DS,
         registration: RS,
         wakeup_service: WS,
         store: CS,
     ) -> Result<Self, ChatError> {
+        let mut delivery = TrackedDelivery::new(delivery);
         let pq_inbox = InboxV2::new(&ident, &mut delivery).map_err(ChatError::generic)?;
         let mls_identity = MlsIdentityProvider::new(ident);
         record::run(mls_identity.signer_key(), &mls_identity.participant_id());
@@ -154,6 +155,18 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
 
     pub fn participant_id(&self) -> ParticipantId {
         self.services.mls_identity.participant_id()
+    }
+
+    /// Every delivery address this client is subscribed to, sorted: its inbox, where invites come,
+    /// and one for each conversation. What was published on them while it was closed is its gap to
+    /// fetch. Joining a conversation adds its address.
+    pub fn delivery_addresses(&self) -> Vec<String> {
+        self.services.ds.subscribed().map(str::to_owned).collect()
+    }
+
+    /// Whether the store holds a key package this installation made, which a peer's invite can use.
+    pub fn has_key_package(&self) -> Result<bool, ChatError> {
+        self.pq_inbox.has_key_package(&self.store)
     }
 
     /// Submit the local account's MLS KeyPackage to the registration service.

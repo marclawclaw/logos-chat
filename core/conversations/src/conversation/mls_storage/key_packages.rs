@@ -1,9 +1,9 @@
 use crate::kv::{KvTransaction, ScopedKvStore};
-use crate::storage::Namespace;
+use crate::storage::{Namespace, StorageError};
 use openmls_traits::storage::{CURRENT_VERSION, Entity, Key};
 
 use super::MlsStorageError;
-use super::format::{decode, encode, sub_key};
+use super::format::{decode, encode, sub_key, sub_key_prefix};
 
 const KEY_PACKAGE: &str = "key_package";
 
@@ -45,6 +45,14 @@ impl<'a> KeyPackages<'a> {
             .get(&sub_key(KEY_PACKAGE, hash_ref)?)?
             .map(|bytes| decode(&bytes))
             .transpose()
+    }
+
+    /// Whether the signer has any.
+    pub(crate) fn any(&self) -> Result<bool, StorageError> {
+        Ok(!self
+            .kv
+            .scan_prefix(&sub_key_prefix(KEY_PACKAGE))?
+            .is_empty())
     }
 
     pub(crate) fn delete(
