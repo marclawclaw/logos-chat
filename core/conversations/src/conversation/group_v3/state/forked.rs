@@ -1,10 +1,11 @@
+use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::ExternalServices;
 
 use super::{GroupV3ConvoData, Gv3States, StateMeta, StateOps, SyncStatus};
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Serialize, Deserialize)]
 pub(in super::super) struct ForkedState;
 
 impl StateMeta for ForkedState {

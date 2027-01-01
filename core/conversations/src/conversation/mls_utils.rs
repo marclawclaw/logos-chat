@@ -5,7 +5,6 @@ use openmls::{
     schedule::EpochAuthenticator,
     versions::ProtocolVersion,
 };
-use openmls_traits::OpenMlsProvider;
 use openmls_traits::types::HpkeKemType;
 use std::collections::HashSet;
 use std::fmt;
@@ -102,8 +101,7 @@ fn validate_keypackage<S: ExternalServices>(
     // Make sure that the lifetime is valid
     // Make sure that the init key and the encryption key are different
     // Make sure that the protocol version is valid
-    let key_package =
-        unchecked.validate(service_ctx.mls_provider.crypto(), ProtocolVersion::Mls10)?;
+    let key_package = unchecked.validate(&service_ctx.crypto, ProtocolVersion::Mls10)?;
 
     // RUSTSEC-2026-0331: a short init_key panics libcrux-kem once openmls
     // encrypts the Welcome to it. Delete when libcrux-kem >= 0.0.10.
@@ -132,7 +130,9 @@ fn validate_keypackage<S: ExternalServices>(
 
 /// Names a group's state at one epoch: a short hash of the epoch authenticator.
 /// Two branches of a fork at the same epoch get different values.
-#[derive(Debug, PartialEq, Clone, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, PartialEq, Clone, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct EpochFingerprint([u8; 7]);
 
 const EPOCH_FINGERPRINT_LABEL: &[u8] = b"logos-chat|epoch-fingerprint|v1\0";

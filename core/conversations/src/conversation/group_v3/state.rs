@@ -9,6 +9,7 @@
 //! ```
 //!
 //! - `Gv3States::dispatch` is the only way to run an op.
+//! - Ops run inside the group's transaction, which ends with the state stored.
 //! - Sync is not a state: it is read from `GroupV3ConvoData::sync`, and a change
 //!   is offered to the current state after every op.
 
@@ -18,10 +19,11 @@ mod idle;
 
 use forked::ForkedState;
 use idle::IdleState;
+use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::conversation::MessageId;
-use crate::service_context::ServiceContext;
+use crate::service_context::TxContext;
 use crate::{ChatError, ExternalServices, SignerKey, SignerRef};
 
 use super::{GroupV3ConvoData, SyncStatus};
@@ -30,7 +32,7 @@ pub(super) trait StateOps<S: ExternalServices>: StateMeta {
     fn add_signer(
         &self,
         data: &mut GroupV3ConvoData,
-        _cx: &mut ServiceContext<S>,
+        _cx: &mut TxContext<'_, S>,
         _signers: &[SignerKey],
     ) -> Result<StateUpdate<()>, ChatError> {
         Err(ChatError::NotAllowedInState {
@@ -43,7 +45,7 @@ pub(super) trait StateOps<S: ExternalServices>: StateMeta {
     fn remove_signer(
         &self,
         data: &mut GroupV3ConvoData,
-        _cx: &mut ServiceContext<S>,
+        _cx: &mut TxContext<'_, S>,
         _signers: &[SignerRef],
     ) -> Result<StateUpdate<()>, ChatError> {
         Err(ChatError::NotAllowedInState {
@@ -56,7 +58,7 @@ pub(super) trait StateOps<S: ExternalServices>: StateMeta {
     fn send_content(
         &self,
         data: &mut GroupV3ConvoData,
-        _cx: &mut ServiceContext<S>,
+        _cx: &mut TxContext<'_, S>,
         _content: &[u8],
     ) -> Result<StateUpdate<MessageId>, ChatError> {
         Err(ChatError::NotAllowedInState {
@@ -92,7 +94,7 @@ impl<T> StateUpdate<T> {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Serialize, Deserialize)]
 pub(super) enum Gv3States {
     Idle(IdleState),
     Forked(ForkedState),

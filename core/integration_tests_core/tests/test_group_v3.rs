@@ -4,7 +4,9 @@ use std::time::Duration;
 use integration_tests_core::TestHarness;
 use libchat::DeliveryService as _;
 use libchat::test_support::group_v3_wire;
-use libchat::{DebugEvent, DeliveryInfo, DeliveryMsgId, Observation, PayloadOutcome};
+use libchat::{
+    DebugEvent, DeliveryInfo, DeliveryMsgId, KvTransaction, Namespace, Observation, PayloadOutcome,
+};
 use tracing::info;
 
 #[test]
@@ -55,6 +57,100 @@ fn create_group(harness: &mut TestHarness<2>) -> String {
         .expect("saro create group");
     harness.process_until_label("Raya join", |h| h.raya().convo_count() == 1);
     convo_id
+}
+
+/// Saro's group keeps its SDS channel in the group's scope: his message in the log, and the rest of
+/// the channel beside it.
+#[test]
+fn groupv3_keeps_its_sds_channel_in_the_groups_scope() {
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+    let message_id = harness.saro().send_content(&convo_id, b"logged").unwrap();
+
+    let tx = KvTransaction::begin(harness.saro().store()).unwrap();
+    let kv = tx.scope(Namespace::new("GroupV3"), &convo_id);
+    assert!(kv.get(b"sds/channel").unwrap().is_some());
+    let entry = format!("sds/log/{message_id}");
+    assert!(kv.get(entry.as_bytes()).unwrap().is_some());
+}
+
+/// Saro's store refuses the commit of his send. Core reloads his group from the store, which never
+/// logged the message. Raya does not hear it, and Saro's next message does not wait on it.
+#[test]
+fn groupv3_a_dropped_send_does_not_hold_up_the_next_message() {
+    const DROPPED: &[u8] = b"dropped";
+    const SENT: &[u8] = b"sent";
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+
+    harness.saro().store().refuse_commits(true);
+    harness
+        .saro()
+        .send_content(&convo_id, DROPPED)
+        .expect_err("the store refuses the commit");
+    harness.saro().store().refuse_commits(false);
+
+    harness.saro().send_content(&convo_id, SENT).unwrap();
+    harness.process_until(|h| h.raya().check(&convo_id, SENT));
+    assert!(!harness.raya().check(&convo_id, DROPPED));
+}
+
+/// A group core reloads after a dropped transaction keeps the one tick it had.
+#[test]
+fn groupv3_a_reloaded_group_keeps_one_tick() {
+    const SARO: usize = 0;
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+
+    harness.saro().store().refuse_commits(true);
+    harness
+        .saro()
+        .send_content(&convo_id, b"dropped")
+        .expect_err("the store refuses the commit");
+    harness.saro().store().refuse_commits(false);
+
+    assert_eq!(harness.pending_wakeups(SARO, &convo_id), 1);
+}
+
+/// Raya restarts. Her new core loads the group from the store and arms its tick, and she and Saro
+/// still hear each other.
+#[test]
+fn groupv3_a_restarted_member_hears_and_is_heard() {
+    const RAYA: usize = 1;
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+    harness.restart(RAYA);
+    assert_eq!(harness.pending_wakeups(RAYA, &convo_id), 1);
+
+    harness
+        .saro()
+        .send_content(&convo_id, b"after the restart")
+        .unwrap();
+    harness.process_until(|h| h.raya().check(&convo_id, b"after the restart"));
+    harness
+        .raya()
+        .send_content(&convo_id, b"heard you")
+        .unwrap();
+    harness.process_until(|h| h.saro().check(&convo_id, b"heard you"));
+}
+
+/// Raya sends, Saro hears her, and Raya restarts. Saro's answer names her message, which SDS
+/// ignores when it comes back to her. Her new core holds it in the SDS log, so she hears the answer.
+#[test]
+fn groupv3_a_restarted_member_hears_an_answer_to_her_own_message() {
+    const RAYA: usize = 1;
+
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+    harness.raya().send_content(&convo_id, b"question").unwrap();
+    harness.process_until(|h| h.saro().check(&convo_id, b"question"));
+    harness.restart(RAYA);
+
+    harness.saro().send_content(&convo_id, b"answer").unwrap();
+    harness.process_until(|h| h.raya().check(&convo_id, b"answer"));
 }
 
 #[test]
@@ -111,6 +207,23 @@ fn groupv3_resend_heals_a_lost_message() {
         .map(|message| message.contents.as_slice())
         .collect();
     assert_eq!(contents, [b"m1", b"m2"]);
+}
+
+/// Saro's store refuses the commit of his message, so the message stays off the wire.
+#[test]
+fn groupv3_a_send_whose_commit_fails_publishes_nothing() {
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let convo_id = create_group(&mut harness);
+    let mut wire = harness.saro().ds().new_consumer();
+    wire.subscribe(&group_v3_wire::delivery_address(&convo_id))
+        .expect("subscribe");
+
+    harness.saro().store().refuse_commits(true);
+    harness
+        .saro()
+        .send_content(&convo_id, b"dropped")
+        .expect_err("the store refuses the commit");
+    assert!(wire.poll().is_none(), "a frame went out before its commit");
 }
 
 #[test]
@@ -298,6 +411,33 @@ fn create_group_for_adds(harness: &mut TestHarness<4>) -> String {
         .expect("saro create group");
     harness.process_until_label("Raya join", |h| h.raya().convo_count() == 1);
     convo_id
+}
+
+/// Saro adds Pax and restarts before the add is finalized. His new core loads the deferred commit
+/// with the Welcome it holds and finalizes it on time, so Pax joins.
+#[test]
+fn groupv3_an_add_deferred_before_a_restart_lands_after_it() {
+    const SARO: usize = 0;
+
+    let mut harness = TestHarness::<4>::new(|_, _| {});
+    let convo_id = create_group_for_adds(&mut harness);
+    let pax = harness.pax().account();
+    harness
+        .saro()
+        .group_add_participants(&convo_id, &[pax])
+        .expect("saro adds pax");
+    harness.restart(SARO);
+
+    harness.process_until_label("Pax join", |h| {
+        h.pax().convo_count() == 1 && h.saro().group_signers(&convo_id).map_or(0, |s| s.len()) == 3
+    });
+    harness
+        .saro()
+        .send_content(&convo_id, b"welcome")
+        .expect("saro send");
+    harness.process_until(|h| {
+        h.pax().check(&convo_id, b"welcome") && h.raya().check(&convo_id, b"welcome")
+    });
 }
 
 #[test]
@@ -806,6 +946,22 @@ fn groupv3_two_commits_do_not_fork_when_one_was_finalized_alone() {
             .group_signers(&convo_id)
             .expect("raya signers"),
     );
+}
+
+/// Each member's MLS state lands in the store under the conversation's scope,
+/// and the key package Raya joined with stays under her signer.
+#[test]
+fn mls_state_is_stored_in_the_conversation_scope() {
+    let mut h = TestHarness::<2>::new(|_, _| {});
+    let raya = [h.raya().account()];
+    let convo = h.saro().create_group_convo_v3(&raya, "", "").unwrap();
+    h.process_until(|h| h.raya().convo_count() == 1);
+
+    for member in 0..2 {
+        assert!(!h.client(member).stored("GroupV3", &convo).is_empty());
+    }
+    let raya_signer = h.raya().signer_key().to_string();
+    assert!(!h.raya().stored("KeyPackages", &raya_signer).is_empty());
 }
 
 #[test]

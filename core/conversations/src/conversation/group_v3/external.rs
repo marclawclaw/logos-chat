@@ -16,11 +16,11 @@
 //! [draft-mahy-mls-private-external]: https://datatracker.ietf.org/doc/html/draft-mahy-mls-private-external-01
 
 use openmls::group::MlsGroup;
-use openmls_traits::OpenMlsProvider;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::types::{HpkeKeyPair, SignatureScheme};
 use prost::Message;
 use prost::bytes::Bytes;
+use serde::{Deserialize, Serialize};
 
 use super::payloads::{GroupV3External, GroupV3ExternalKind};
 use super::sealed::{MAX_SEALED_LEN, SealedMessage};
@@ -99,23 +99,17 @@ pub(super) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 ///
 /// Uses the plain exporter: `safe_export_secret` ratchets per call, so members
 /// would disagree.
-pub fn derive_external_keys<P: OpenMlsProvider>(
+pub fn derive_external_keys<C: OpenMlsCrypto>(
     group: &MlsGroup,
-    provider: &P,
+    crypto: &C,
 ) -> Result<HpkeKeyPair, ExternalError> {
     let ciphersuite = group.ciphersuite();
 
     let ikm = group
-        .export_secret(
-            provider.crypto(),
-            EXPORTER_LABEL,
-            &[],
-            ciphersuite.hash_length(),
-        )
+        .export_secret(crypto, EXPORTER_LABEL, &[], ciphersuite.hash_length())
         .map_err(|e| ExternalError::Derive(e.to_string()))?;
 
-    provider
-        .crypto()
+    crypto
         .derive_hpke_keypair(ciphersuite.hpke_config(), &ikm)
         .map_err(|e| ExternalError::Derive(e.to_string()))
 }
@@ -183,7 +177,7 @@ impl Admitted {
 }
 
 /// One state of the group. Branches of a fork share an epoch, so the id too.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Branch {
     pub epoch: u64,
     pub epoch_id: String,
@@ -243,6 +237,7 @@ pub(super) mod tests {
     use super::*;
     use crate::conversation::mls_extensions::capabilities_with_group_metadata;
     use crate::inbox_v2::MlsEphemeralPqProvider;
+    use openmls_traits::OpenMlsProvider as _;
 
     pub fn provider() -> MlsEphemeralPqProvider {
         MlsEphemeralPqProvider::new().expect("provider")

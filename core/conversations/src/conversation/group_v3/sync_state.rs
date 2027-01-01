@@ -13,6 +13,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::SignerKey;
 use crate::conversation::ConvoStatus;
 use crate::conversation::mls_utils::EpochFingerprint;
@@ -70,12 +72,47 @@ pub(crate) struct GroupSyncState {
     remote: HashMap<SignerKey, WitnessedEpochData>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct WitnessedEpochData {
     epoch_data: EpochData,
     lamport_timestamp: u64,
 }
 
+/// What [`GroupSyncState`] keeps across a restart: all of it but our key.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StoredSyncState {
+    local_epoch: u64,
+    local: VecDeque<EpochFingerprint>,
+    remote: Vec<(Vec<u8>, WitnessedEpochData)>,
+}
+
 impl GroupSyncState {
+    pub(crate) fn stored(&self) -> StoredSyncState {
+        StoredSyncState {
+            local_epoch: self.local_epoch,
+            local: self.local.clone(),
+            remote: self
+                .remote
+                .iter()
+                .map(|(signer_key, witnessed)| (signer_key.as_bytes().to_vec(), witnessed.clone()))
+                .collect(),
+        }
+    }
+
+    /// Resumes what [`Self::stored`] kept, for the member `own` names.
+    pub(crate) fn restore(own: SignerKey, stored: StoredSyncState) -> Self {
+        Self {
+            own,
+            local_epoch: stored.local_epoch,
+            local: stored.local,
+            remote: stored
+                .remote
+                .into_iter()
+                .map(|(signer_key, witnessed)| (SignerKey::from(signer_key.as_slice()), witnessed))
+                .collect(),
+        }
+    }
+
     pub(crate) fn new(own: SignerKey, epoch: u64, fingerprint: EpochFingerprint) -> Self {
         Self {
             own,

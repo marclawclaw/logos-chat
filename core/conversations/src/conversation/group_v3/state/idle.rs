@@ -1,12 +1,13 @@
+use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::conversation::MessageId;
-use crate::service_context::ServiceContext;
+use crate::service_context::TxContext;
 use crate::{ChatError, ExternalServices, SignerKey, SignerRef};
 
 use super::{GroupV3ConvoData, Gv3States, StateMeta, StateOps, StateUpdate, SyncStatus, defaults};
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Serialize, Deserialize)]
 pub(in super::super) struct IdleState;
 
 impl StateMeta for IdleState {
@@ -34,7 +35,7 @@ impl<S: ExternalServices> StateOps<S> for IdleState {
     fn add_signer(
         &self,
         data: &mut GroupV3ConvoData,
-        cx: &mut ServiceContext<S>,
+        cx: &mut TxContext<'_, S>,
         signers: &[SignerKey],
     ) -> Result<StateUpdate<()>, ChatError> {
         defaults::add_signer(data, cx, signers)
@@ -43,7 +44,7 @@ impl<S: ExternalServices> StateOps<S> for IdleState {
     fn remove_signer(
         &self,
         data: &mut GroupV3ConvoData,
-        cx: &mut ServiceContext<S>,
+        cx: &mut TxContext<'_, S>,
         signers: &[SignerRef],
     ) -> Result<StateUpdate<()>, ChatError> {
         defaults::remove_signer(data, cx, signers)
@@ -52,7 +53,7 @@ impl<S: ExternalServices> StateOps<S> for IdleState {
     fn send_content(
         &self,
         data: &mut GroupV3ConvoData,
-        cx: &mut ServiceContext<S>,
+        cx: &mut TxContext<'_, S>,
         content: &[u8],
     ) -> Result<StateUpdate<MessageId>, ChatError> {
         defaults::send_content(data, cx, content)

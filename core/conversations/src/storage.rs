@@ -35,7 +35,7 @@ pub enum StorageError {
 pub type KvPair = (Vec<u8>, Vec<u8>);
 
 /// The name an owner files its state under: a conversation type's name such as GroupV1, or
-/// InboxV2 for the key packages it mints. The substrate stores the name and never reads it.
+/// KeyPackages for a signer's key packages. The substrate stores the name and never reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Namespace(&'static str);
 
@@ -87,26 +87,4 @@ pub trait KvTx {
     fn delete_namespace(&self, ns: Namespace) -> Result<(), StorageError>;
 
     fn commit(self: Box<Self>) -> Result<(), StorageError>;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConversationMeta {
-    pub local_convo_id: String,
-    /// The name of the conversation's type, such as `GroupV1`.
-    pub convo_type: String,
-}
-
-pub trait ConversationStore {
-    fn save_conversation(&mut self, meta: &ConversationMeta) -> Result<(), StorageError>;
-
-    fn load_conversation(
-        &self,
-        local_convo_id: &str,
-    ) -> Result<Option<ConversationMeta>, StorageError>;
-
-    fn remove_conversation(&mut self, local_convo_id: &str) -> Result<(), StorageError>;
-
-    fn load_conversations(&self) -> Result<Vec<ConversationMeta>, StorageError>;
-
-    fn has_conversation(&self, local_convo_id: &str) -> Result<bool, StorageError>;
 }
