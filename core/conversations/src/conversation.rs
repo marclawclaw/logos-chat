@@ -140,6 +140,11 @@ pub(crate) trait ConvoBase {
     /// that distinction; today it reflects live membership.
     fn can_send(&self) -> bool;
 
+    /// Whether this participant left. `false` if somebody else removed it.
+    fn has_left(&self) -> bool {
+        false
+    }
+
     // All GroupConvos MUST return ConvoMetadata
     // the return type is Option<_> to support legacy ConvoTypes which
     // are being phased out.
@@ -171,6 +176,14 @@ pub(crate) trait GroupConvo<S: ExternalServices>: Convo<S> + std::fmt::Debug + S
         Err(ChatError::UnsupportedFunction(
             self.id().into(),
             "Change details".into(),
+        ))
+    }
+
+    /// Leaves for good, with every installation of ours.
+    fn leave(&mut self, _cx: &mut ConvoContext<'_, S>) -> Result<(), ChatError> {
+        Err(ChatError::UnsupportedFunction(
+            self.id().into(),
+            "Leave".into(),
         ))
     }
 
@@ -248,8 +261,8 @@ pub enum ConvoStatus {
     /// The protocol can't bring the conversation into a healthy state. It needs to be
     /// repaired before it can be used again.
     NeedsRepair,
-    /// The conversation has ended. It cannot be repaired, and will not return to
-    /// a Healthy status
+    /// The conversation has ended: this participant left or was removed. It cannot be repaired.
+    /// Only a new invite to it makes it Healthy again.
     Closed,
 }
 

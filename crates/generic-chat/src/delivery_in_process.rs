@@ -32,6 +32,12 @@ impl MessageBus {
         senders.push(sender);
     }
 
+    fn unregister(&self, address: &str, sender: &Sender<Message>) {
+        if let Some(senders) = self.routes.lock().unwrap().get_mut(address) {
+            senders.retain(|s| !s.same_channel(sender));
+        }
+    }
+
     /// A message's delivery message id is its index among all the bus carried.
     fn publish(&self, address: &str, data: Vec<u8>) -> DeliveryMsgId {
         let mut published = self.published.lock().unwrap();
@@ -113,6 +119,11 @@ impl DeliveryService for InProcessDelivery {
 
     fn subscribe(&mut self, delivery_address: &str) -> Result<(), Self::Error> {
         self.bus.register(delivery_address, self.inbound_tx.clone());
+        Ok(())
+    }
+
+    fn unsubscribe(&mut self, delivery_address: &str) -> Result<(), Self::Error> {
+        self.bus.unregister(delivery_address, &self.inbound_tx);
         Ok(())
     }
 

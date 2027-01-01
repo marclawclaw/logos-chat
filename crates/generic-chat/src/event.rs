@@ -117,14 +117,18 @@ pub enum Event {
     },
     /// A conversation's [`ConvoStatus`] changed. On [`ConvoStatus::NeedsRepair`]
     /// this member can no longer read part of the group; ask to be re-added with
-    /// [`ChatClient::request_readd`](crate::ChatClient::request_readd).
+    /// [`ChatClient::request_readd`](crate::ChatClient::request_readd). On [`ConvoStatus::Closed`]
+    /// this account left or was removed, see
+    /// [`ChatClient::has_left`](crate::ChatClient::has_left). A closed conversation is reported
+    /// again each time the client opens.
     ConversationStatusChanged {
         convo_id: Arc<str>,
         status: ConvoStatus,
     },
-    /// A re-add this member asked for landed: the group is readable again,
-    /// from the commit that re-added it on. Messages sent on the other branch
-    /// meanwhile are not recovered.
+    /// The group is readable again, from the commit that added this member
+    /// back on: a re-add it asked for landed, or somebody invited it to a group
+    /// it had left or been removed from. Messages sent meanwhile, or on the
+    /// other branch, are not recovered.
     ConversationRejoined {
         convo_id: Arc<str>,
     },

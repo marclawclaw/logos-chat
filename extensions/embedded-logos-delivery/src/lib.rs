@@ -215,6 +215,10 @@ impl DeliveryService for EmbeddedLogosDelivery {
             .subscribe(&content_topic_for(delivery_address))
     }
 
+    fn unsubscribe(&mut self, delivery_address: &str) -> Result<(), DeliveryError> {
+        EmbeddedLogosDelivery::unsubscribe(self, delivery_address)
+    }
+
     fn fetch_messages(
         &mut self,
         delivery_address: &str,

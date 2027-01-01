@@ -66,6 +66,10 @@ impl<T: DeliveryService> TrackedDelivery<T> {
         self.subscribed.iter().map(String::as_str)
     }
 
+    pub fn is_subscribed(&self, delivery_address: &str) -> bool {
+        self.subscribed.contains(delivery_address)
+    }
+
     pub fn get_mut(&mut self) -> &mut T {
         &mut self.inner
     }
@@ -132,6 +136,11 @@ impl<T: DeliveryService> DeliveryService for TrackedDelivery<T> {
         self.inner.subscribe(delivery_address)?;
         self.subscribed.insert(delivery_address.to_owned());
         Ok(())
+    }
+
+    fn unsubscribe(&mut self, delivery_address: &str) -> Result<(), Self::Error> {
+        self.subscribed.remove(delivery_address);
+        self.inner.unsubscribe(delivery_address)
     }
 
     fn fetch_messages(

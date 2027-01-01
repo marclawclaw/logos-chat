@@ -261,6 +261,10 @@ impl GroupV3ConvoData {
             debug!(convo = %self.convo_id, "re-add request deferred: a commit is pending");
             return Ok(self.default_outcome());
         }
+        if self.leaving.is_some() {
+            debug!(convo = %self.convo_id, "re-add request left to others: we left");
+            return Ok(self.default_outcome());
+        }
         let roster: Vec<_> = self
             .mls_group
             .members()

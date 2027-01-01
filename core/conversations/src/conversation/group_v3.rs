@@ -16,6 +16,7 @@ mod finality;
 mod handlers;
 #[cfg(any(test, feature = "test-support"))]
 pub mod inspect;
+mod leave;
 mod payloads;
 mod readd;
 mod roles;
@@ -71,11 +72,13 @@ use super::mls_utils::{fetch_key_packages, member_diff, unique};
 use self::beacons::Beacons;
 use self::commits::DeferredCommit;
 use self::debug_data::DebugState;
+use self::leave::{HeardLeave, Leaving};
 use self::payloads::EncryptedSdsMessage;
 use self::roles::Changes;
 use self::sds_channel::{MAX_GROUP_ID_LEN, SDS_TICK_INTERVAL, SdsChannel};
 use self::sds_fs::{ReliabilityKeys, WelcomeKeys};
 use self::send::Outgoing;
+use self::state_store::Replaced;
 use self::sync_state::{GroupSyncState, SyncStatus};
 
 // Type Aliases
@@ -193,13 +196,15 @@ impl GroupV3Convo {
             Span::current().record("convo", display(ConvoId(&data.convo_id)));
             trace::epoch(&data);
 
-            // A replaced group's subscription and tick carry over.
-            if held.is_none() {
+            // A replaced group's subscription and tick carry over, unless we left it and it ended
+            // both.
+            let address = delivery_address_from_id(&data.convo_id);
+            if held.is_none() || !cx.services.ds.is_subscribed(&address) {
                 data.init(cx.services)?;
             }
             if let Some(held) = &held {
                 forget_held_group(cx.kv, held, &data.mls_group)?;
-                data.changes = state_store::held_changes(cx.kv)?;
+                data.changes = Replaced::read(cx.kv)?.changes;
                 cx.services.readd_pending.remove(&data.convo_id);
                 info!(convo = %data.convo_id, "a Welcome replaced a group we held");
             }
@@ -231,12 +236,19 @@ impl GroupV3Convo {
     }
 
     /// Starts a group loaded after a restart: subscribes to its address, arms its tick, and starts
-    /// over the waits that ran while we were closed.
+    /// over the waits that ran while we were closed. A group we are out of only gets the one tick
+    /// that tells the app so.
     pub(crate) fn resume<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
     ) -> Result<(), ChatError> {
+        if self.data.is_out() {
+            cx.wakeup_service
+                .wakeup_in(SDS_TICK_INTERVAL, self.data.convo_id.clone());
+            return Ok(());
+        }
         self.data.finality.start_over();
+        self.data.restart_leave_waits(cx.clock.now());
         self.data.init(cx)
     }
 
@@ -244,6 +256,21 @@ impl GroupV3Convo {
     /// [`DIRECT_NAME`], without roles. Only a display hint, as any group of two can take that name.
     pub(crate) fn is_direct(&self) -> bool {
         self.data.is_direct()
+    }
+
+    /// The tick that ends a group we are out of: no other follows it.
+    fn close_down<S: ExternalServices>(
+        &mut self,
+        cx: &mut ConvoContext<'_, S>,
+    ) -> Result<ConvoOutcome, ChatError> {
+        self.transaction(cx, |convo, cx| {
+            let mut outcome = ConvoOutcome {
+                observations: convo.data.close_down(cx.services),
+                ..convo.data.default_outcome()
+            };
+            convo.data.report_status(&mut outcome);
+            Ok(outcome)
+        })
     }
 
     /// Writes what the group keeps outside OpenMLS into its scope. Every transaction ends with it,
@@ -262,6 +289,7 @@ impl GroupV3Convo {
     ) -> Result<T, ChatError> {
         let landed = cx.transaction(|cx| {
             let value = op(self, cx)?;
+            self.state.close_if_over(&mut self.data);
             self.store(cx.kv)?;
             Ok(value)
         });
@@ -303,6 +331,10 @@ struct GroupV3ConvoData {
     changes: Vec<GroupChange>,
     /// Who made a commit we refused, and the epoch they left the group at, oldest first.
     refused: VecDeque<(Vec<u8>, u64)>,
+    /// Set once we left.
+    leaving: Option<Leaving>,
+    /// Members who left and are still to be removed.
+    leaves: Vec<HeardLeave>,
     /// Commits what the roles forbid, as an altered client could.
     #[cfg(feature = "test-support")]
     ignores_roles: bool,
@@ -422,6 +454,8 @@ impl GroupV3ConvoData {
             debug_data: DebugState::default(),
             changes: Vec::new(),
             refused: VecDeque::new(),
+            leaving: None,
+            leaves: Vec::new(),
             #[cfg(feature = "test-support")]
             ignores_roles: false,
         })
@@ -433,7 +467,7 @@ impl GroupV3ConvoData {
 /// so fast test commits don't shrink it under an SDS tick.
 const READD_WELCOME_WAIT: Duration = Duration::from_secs(360);
 
-/// A Welcome for a group we hold. Once we were removed from it, any later
+/// A Welcome for a group we hold. Once we left it or were removed, any later
 /// Welcome adds us again: a Welcome for a group we don't hold is accepted from
 /// anyone too. Otherwise it is a re-add: accept it only while we wait for one,
 /// only from a member of that group who vouched for the branch we asked, and
@@ -452,10 +486,10 @@ fn held_group_to_replace<S: ExternalServices>(
         return Ok(None);
     };
     let epoch = staged.group_context().epoch();
-    if !held.is_active() {
+    if !held.is_active() || Replaced::read(cx.kv)?.has_left() {
         if epoch <= held.epoch() {
             return Err(ChatError::generic(
-                "a Welcome no later than our removal from the group",
+                "a Welcome no later than the end of our time in the group",
             ));
         }
         return Ok(Some(held));
@@ -546,7 +580,7 @@ impl GroupV3ConvoData {
 
     /// Reports the status once it differs from what the app last heard.
     fn report_status(&mut self, outcome: &mut ConvoOutcome) {
-        let status = self.sync_status().convo_status();
+        let status = self.convo_status();
         if status != self.reported_status {
             self.reported_status = status;
             outcome
@@ -652,6 +686,14 @@ where
         })
     }
 
+    fn leave(&mut self, cx: &mut ConvoContext<'_, S>) -> Result<(), ChatError> {
+        self.transaction(cx, |convo, cx| {
+            convo
+                .state
+                .dispatch(&mut convo.data, |state, data| state.leave(data, cx))
+        })
+    }
+
     fn roles(&self) -> Result<GroupRoles, ChatError> {
         self.data.refuse_direct("Roles")?;
         Ok(self.data.group_roles())
@@ -728,6 +770,9 @@ where
         payload: &[u8],
         delivery_info: Option<&DeliveryInfo>,
     ) -> Result<ConvoOutcome, ChatError> {
+        if self.data.has_left_unremoved() {
+            return Ok(self.data.default_outcome());
+        }
         let message = EncryptedSdsMessage::decode(payload)?;
         self.transaction(cx, |convo, cx| {
             let data = &mut convo.data;
@@ -744,6 +789,9 @@ where
 
     #[instrument(name = "groupv3.wakeup", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = %ConvoId(&self.data.convo_id), epoch = self.data.mls_group.epoch().as_u64()))]
     fn wakeup(&mut self, cx: &mut ConvoContext<'_, S>) -> Result<ConvoOutcome, ChatError> {
+        if self.data.is_out() {
+            return self.close_down(cx);
+        }
         cx.services
             .wakeup_service
             .wakeup_in(SDS_TICK_INTERVAL, self.data.convo_id.clone());
@@ -827,7 +875,7 @@ impl Typed for GroupV3Convo {
 
 impl HasStatus for GroupV3Convo {
     fn status(&self) -> ConvoStatus {
-        self.data.sync_status().convo_status()
+        self.data.convo_status()
     }
 }
 
@@ -855,7 +903,11 @@ impl ConvoBase for GroupV3Convo {
     }
 
     fn can_send(&self) -> bool {
-        mls_groups::can_send(&self.data.mls_group)
+        !self.data.is_closed()
+    }
+
+    fn has_left(&self) -> bool {
+        self.data.leaving.is_some()
     }
 
     fn metadata(&self) -> Option<ConvoMetadata> {

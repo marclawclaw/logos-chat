@@ -40,10 +40,6 @@ pub(crate) fn pending_signers(group: &MlsGroup) -> Result<Vec<crate::Signer>, su
     Ok(signers?)
 }
 
-pub(crate) fn can_send(group: &MlsGroup) -> bool {
-    group.is_active()
-}
-
 pub(crate) fn metadata(group: &MlsGroup) -> Option<crate::ConvoMetadata> {
     info(group).map(Into::into)
 }

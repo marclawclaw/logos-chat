@@ -371,6 +371,33 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         })
     }
 
+    /// Leaves a GroupV3 group for good, with every installation of this client's participant.
+    ///
+    /// The conversation is [`ConvoStatus::Closed`] at once: nothing more is sent or read. Another
+    /// member then removes this participant for the others to see, and until one has, this client
+    /// stays on the group's address. A client of the original's can't do it, and if nobody else is
+    /// there it goes on showing who left. A group's last admin can't leave while others stay
+    /// ([`ChatError::LastAdmin`]): first [make](Self::group_change) somebody else one, and wait for
+    /// that to be settled.
+    pub fn group_leave(&mut self, convo_id: &str) -> Result<(), ChatError> {
+        self.with_convo(convo_id, |convo, cx| match convo {
+            ConvoTypeOwned::Group(group_convo) => group_convo.leave(cx),
+            ConvoTypeOwned::Direct(convo) => Err(ChatError::UnsupportedFunction(
+                convo.id().into(),
+                "Leave".into(),
+            )),
+        })
+    }
+
+    /// Whether this participant left the group, here or on another installation. `false` if it was
+    /// removed.
+    pub fn has_left(&self, convo_id: &str) -> Result<bool, ChatError> {
+        self.cached_convos
+            .get(convo_id)
+            .map(|scoped| scoped.convo.has_left())
+            .ok_or_else(|| ChatError::NoConvo(convo_id.into()))
+    }
+
     /// Who the group's admins are, and who may invite.
     pub fn group_roles(&self, convo_id: &str) -> Result<GroupRoles, ChatError> {
         match self.cached_convos.get(convo_id).map(|scoped| &scoped.convo) {
@@ -861,9 +888,17 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         let mut cx = self
             .services
             .for_convo(&self.store, scoped.namespace, convo_id);
+        let had_left = scoped.convo.has_left();
         let outcome = op(&mut scoped.convo, &mut cx);
+        let is_leaving = !had_left && scoped.convo.has_left();
         if outcome.is_err() {
             self.reload(convo_id);
+        } else if is_leaving {
+            // A request to leave names a leaf by its key. Invited again with the same key package,
+            // this installation would sit on that very leaf, and the old request would remove it.
+            if let Err(e) = self.register_keypackage() {
+                warn!(convo = %convo_id, error = %e, "no new key package after leaving");
+            }
         }
         outcome
     }
@@ -1160,6 +1195,13 @@ impl<S: ExternalServices> ConvoBase for ConvoTypeOwned<S> {
         match self {
             ConvoTypeOwned::Group(group_convo) => group_convo.pending_signers(),
             ConvoTypeOwned::Direct(convo) => convo.pending_signers(),
+        }
+    }
+
+    fn has_left(&self) -> bool {
+        match self {
+            ConvoTypeOwned::Group(group_convo) => group_convo.has_left(),
+            ConvoTypeOwned::Direct(convo) => convo.has_left(),
         }
     }
 

@@ -340,6 +340,25 @@ where
         self.change_group(convo_id, GroupChange::Role { account, role })
     }
 
+    /// Leave a group for good, with every installation of this account.
+    ///
+    /// The conversation is closed at once: it reads [`ConvoStatus::Closed`], nothing more is sent
+    /// or received, and [`Event::ConversationStatusChanged`] follows. Another member's client then
+    /// removes the account for the others to see, usually within minutes. Until one has, this
+    /// client stays subscribed to the group's address. Fails with
+    /// [`ChatError::LastAdmin`](libchat::ChatError) for the only admin of a group others stay in:
+    /// make somebody else one first, and wait for [`Event::GroupChangeMade`]. Only a GroupV3 group
+    /// can be left. A new invite to it reads as [`Event::ConversationRejoined`].
+    pub fn leave_group(&mut self, convo_id: &str) -> Result<(), ClientError> {
+        self.core.lock().group_leave(convo_id).map_err(Into::into)
+    }
+
+    /// Whether this account left the conversation, here or on another installation. `false` for a
+    /// closed conversation somebody removed it from.
+    pub fn has_left(&self, convo_id: &str) -> Result<bool, ClientError> {
+        self.core.lock().has_left(convo_id).map_err(Into::into)
+    }
+
     /// Choose who may add people to the group. Only an admin may. See
     /// [`Self::set_group_metadata`] for when it takes effect.
     pub fn set_invite_policy(

@@ -180,6 +180,16 @@ impl GroupV3ConvoData {
         let bytes = app_msg.into_bytes();
 
         let content = match Frame::decode(&*bytes)?.payload {
+            Some(GroupV3FrameType::Leave(request)) => {
+                return match sender {
+                    Some(sender) => self.hear_leave(cx, &sender, request),
+                    None => Ok(self.default_outcome()),
+                };
+            }
+            // Who left the group reads no more of it.
+            Some(GroupV3FrameType::Content(_)) if self.leaving.is_some() => {
+                return Ok(self.default_outcome());
+            }
             Some(GroupV3FrameType::Content(content)) => content,
             other => {
                 debug!(convo = %self.convo_id, ?other, "ignoring non-content frame");
@@ -217,7 +227,14 @@ impl GroupV3ConvoData {
         let fingerprint = EpochFingerprint::from_staged_commit(&commit)
             .unwrap_or_else(EpochFingerprint::removing_us);
 
-        let verdict = roles::judge(&cx.crypto, &self.convo_id, &self.mls_group, author, &commit);
+        let verdict = roles::judge(
+            &cx.crypto,
+            &cx.auth,
+            &self.convo_id,
+            &self.mls_group,
+            author,
+            &commit,
+        );
         if let Err(refusal) = verdict {
             warn!(convo = %self.convo_id, ?refusal, %fingerprint, "refused a commit its author had no right to make");
             if let Some(author) = author {

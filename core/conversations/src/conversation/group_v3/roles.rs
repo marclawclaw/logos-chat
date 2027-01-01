@@ -9,9 +9,10 @@
 //! - A commit is judged against the epoch it was made in, on arrival, and only on what every
 //!   member holds at that epoch: each must come to the same verdict, or the group splits.
 //! - Only an admin can seat a leaf under an admin's name. So a leaf that carries one is an
-//!   admin's, and no verdict needs the auth service, whose answers differ by member and hour.
-//! - A repair removes a leaf too, whoever makes it. The commit then carries the request the leaf's
-//!   owner signed for it, in a proposal of our own.
+//!   admin's, and its commits need no word from the auth service, whose answers differ by member
+//!   and hour.
+//! - A repair removes a leaf too, and so does answering a member who left, whoever makes the
+//!   commit. It then carries the request the leaf's owner signed for it, in a proposal of our own.
 
 use std::collections::BTreeSet;
 
@@ -31,10 +32,12 @@ use crate::conversation::mls_groups;
 use crate::conversation::mls_storage::MlsAdapter;
 use crate::conversation::mls_utils::EpochFingerprint;
 use crate::service_context::TxContext;
+use crate::service_traits::AuthService;
 use crate::types::{GroupRoles, InvitePolicy};
 use crate::{ChatError, ExternalServices, ParticipantId, SignerKey};
 
 use super::GroupV3ConvoData;
+use super::leave::LeaveRequest;
 use super::payloads::EpochData;
 use super::sealed::{self, ReAddRequest, SealedMessage};
 
@@ -61,7 +64,7 @@ pub(super) enum Refusal {
 /// What lets a member who is no admin remove another's leaf.
 #[derive(Clone, PartialEq, Message)]
 pub(super) struct RemovalProof {
-    #[prost(oneof = "ProofKind", tags = "1")]
+    #[prost(oneof = "ProofKind", tags = "1, 2")]
     pub kind: Option<ProofKind>,
 }
 
@@ -70,6 +73,9 @@ pub(super) enum ProofKind {
     /// The owner asked for its leaf to be replaced.
     #[prost(message, tag = "1")]
     ReAdd(ReAddRequest),
+    /// The owner left for good.
+    #[prost(message, tag = "2")]
+    Leave(LeaveRequest),
 }
 
 /// The roles as they stand among the participants seated.
@@ -184,6 +190,7 @@ fn without_gone_admins(
 /// Judges a commit `author` made in the group's current epoch.
 pub(super) fn judge(
     crypto: &impl OpenMlsCrypto,
+    auth: &impl AuthService,
     convo_id: &str,
     group: &MlsGroup,
     author: Option<&Member>,
@@ -253,6 +260,11 @@ pub(super) fn judge(
                 return Err(Refusal::Removal);
             }
             is_readd = true;
+        }
+        Some(ProofKind::Leave(req)) => {
+            if !added.is_empty() || !req.covers(crypto, auth, convo_id, &removed) {
+                return Err(Refusal::Removal);
+            }
         }
     }
 
@@ -334,6 +346,17 @@ impl GroupV3ConvoData {
         }
     }
 
+    /// The change to the details that comes with removing the leaves at `gone`, if an admin goes.
+    pub(super) fn details_without_gone_admins(
+        &self,
+        gone: &BTreeSet<LeafNodeIndex>,
+    ) -> Result<Option<Extensions<GroupContext>>, ChatError> {
+        let group = &self.mls_group;
+        without_gone_admins(group, &seated_without(group, gone))
+            .map(|info| mls_groups::extensions_with_info(group, &info))
+            .transpose()
+    }
+
     /// The change to the details that comes with an add, if one does: an admin who left and comes
     /// back is taken off the list. Fails if our participant may not add these.
     pub(super) fn authorize_add(
@@ -368,9 +391,7 @@ impl GroupV3ConvoData {
         if !returns {
             return Ok(None);
         }
-        without_gone_admins(group, &standing.seated)
-            .map(|info| mls_groups::extensions_with_info(group, &info))
-            .transpose()
+        self.details_without_gone_admins(&BTreeSet::new())
     }
 
     /// Stages one commit with all of `changes`, and returns it with the Welcome for those it adds.

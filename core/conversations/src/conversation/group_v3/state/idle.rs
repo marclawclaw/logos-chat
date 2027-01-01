@@ -59,6 +59,14 @@ impl<S: ExternalServices> StateOps<S> for IdleState {
         data.change_details(cx, change).map(StateUpdate::stay)
     }
 
+    fn leave(
+        &self,
+        data: &mut GroupV3ConvoData,
+        cx: &mut TxContext<'_, S>,
+    ) -> Result<StateUpdate<()>, ChatError> {
+        data.leave(cx).map(StateUpdate::stay)
+    }
+
     fn send_content(
         &self,
         data: &mut GroupV3ConvoData,
