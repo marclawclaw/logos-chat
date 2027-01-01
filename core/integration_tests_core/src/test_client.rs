@@ -5,7 +5,7 @@ use libchat::{
     ConversationId, Core, IdentityProvider, KvPair, KvTransaction, Namespace, PayloadOutcome,
 };
 use libchat::{ParticipantId, SignerKey};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::ops::{Deref, DerefMut};
 use std::time::Duration;
@@ -195,6 +195,12 @@ pub struct Observation {
     outcome: PayloadOutcome,
 }
 
+impl Observation {
+    pub fn outcome(&self) -> &PayloadOutcome {
+        &self.outcome
+    }
+}
+
 #[allow(unused)]
 pub struct TestHarness<const N: usize> {
     addresses: HashMap<usize, SignerKey>,
@@ -205,6 +211,8 @@ pub struct TestHarness<const N: usize> {
     rs: EphemeralRegistry,
     wakeup_service: WS,
     cb: Box<OnMessageCallback>,
+    /// Clients [`Self::close`] stopped.
+    closed: HashSet<usize>,
     // List of outcomes that were detected across all clients.
     pub observed_outcomes: Vec<Observation>,
 }
@@ -249,6 +257,7 @@ impl<const N: usize> TestHarness<N> {
             rs,
             wakeup_service: ws,
             cb: Box::new(cb),
+            closed: HashSet::new(),
             observed_outcomes: vec![],
         }
     }
@@ -257,11 +266,18 @@ impl<const N: usize> TestHarness<N> {
         &self.clients[i]
     }
 
+    /// Closes client `i` until [`Self::restart`]: it hears nothing and none of its wakeups fire.
+    pub fn close(&mut self, i: usize) {
+        self.wakeup_service.forget(i);
+        self.closed.insert(i);
+    }
+
     /// Restarts client `i` as an app restart would: the same identity over the same store, in a
     /// new core that holds what it loads from the store. It hears nothing published before, and
     /// the old core's wakeups are gone.
     pub fn restart(&mut self, i: usize) {
         self.wakeup_service.forget(i);
+        self.closed.remove(&i);
         let old = self.clients.remove(i);
         let account = old.account();
         let tolerate_inbound_errors = old.tolerate_inbound_errors;
@@ -355,7 +371,10 @@ impl<const N: usize> TestHarness<N> {
 
     fn process_payloads(&mut self) {
         // Process existing payloads for all clients.
-        for client in self.clients.iter_mut() {
+        for (i, client) in self.clients.iter_mut().enumerate() {
+            if self.closed.contains(&i) {
+                continue;
+            }
             for outcome in client.drain_outcomes() {
                 info!(id = ?client.signer_key(), ?outcome, "Process drain");
                 self.observed_outcomes.push(Observation {
