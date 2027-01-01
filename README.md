@@ -1,7 +1,8 @@
 > [!IMPORTANT]
 > **This is marclawclaw's fork (φ) of [logos-messaging/logos-chat](https://github.com/logos-messaging/logos-chat),**
-> not the Logos original, and not reviewed or endorsed by Logos. It is the library behind φ Chat Module
-> ([marclawclaw/logos-chat-module](https://github.com/marclawclaw/logos-chat-module)). See
+> not the Logos original, and not reviewed or endorsed by Logos. φ Chat Module
+> ([marclawclaw/logos-chat-module](https://github.com/marclawclaw/logos-chat-module)) is built on it, in part: its
+> `Cargo.toml` says which crates come from here. See
 > [what differs](#what-differs-from-the-original).
 
 # logos-chat
