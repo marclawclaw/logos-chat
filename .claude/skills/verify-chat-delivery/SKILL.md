@@ -21,11 +21,11 @@ It does if it changes one of these.
 | `group_v3/sds_channel.rs`, and the `sds` version in `core/conversations/Cargo.toml` | Resends, fetches what is missing, puts in order, says "Delivered" |
 | `group_v3/handlers.rs`: `handle_mls_protocol_msg`, `handle_later_epoch_msgs` | What becomes of a message from before or after a change of members |
 | `group_v3/commits.rs`, `finality.rs` | When a change takes effect, and which of several wins |
-| `group_v3.rs`: `wakeup`, `stage_add`; `group_v3/send.rs`; `inbox_v2.rs` | The timer, and invitations |
+| `group_v3.rs`: `wakeup`, `stage_add`; `group_v3/send.rs`, `invitations.rs`, `additions.rs`; `inbox_v2.rs` | The timer, and what makes sure that an addition and its invitation happen |
 | `group_v3/sync_state.rs`, `state/`, `readd.rs`, `beacons.rs` | Noticing a split and repairing it |
-| `group_v1.rs`, `causal_history.rs` | Direct chats |
+| `group_v1.rs`, `unacked.rs`, `causal_history.rs` | Direct chats |
 
-Sync commit: `09ce399cdfa361e54063bdb8477de77ef5363fbe`
+Sync commit: `1232d67019acf7e2f0452b31a6d31d55b3c02295`
 
 Covered: `core/conversations/src/conversation`
 Covered: `core/conversations/src/core.rs`
@@ -36,7 +36,7 @@ Covered: `core/conversations/Cargo.toml`
 ## Run it
 
 ```sh
-.claude/skills/verify-chat-delivery/check.sh                             # about 15 seconds on 4 cores
+.claude/skills/verify-chat-delivery/check.sh                             # about 2 minutes on 4 cores
 .claude/skills/verify-chat-delivery/check.sh write-while-somebody-joins  # one scenario, with the steps of its known findings
 .claude/skills/verify-chat-delivery/check.sh self-test                   # about a minute, after changing the check
 ```
@@ -67,19 +67,15 @@ The check always runs the code as it is, so its result holds for the change. Wha
 
 1. Look at what changed: `git diff <sync commit> -- <covered path>`.
 2. If a change brings a new way to send, lose or hold back messages, add a `Step` in `.claude/verification/src/lib.rs`, and a scenario in `src/bin/delivery.rs`. Keep a scenario under about 2,000 orders.
-3. If `COMMIT_FINALIZE_TIMEOUT` changed, change `PAST_THE_COMMIT_TIMEOUT` too. If retries now take longer than 16 minutes, so must `calm_down`.
+3. If `COMMIT_FINALIZE_TIMEOUT` changed, change `PAST_THE_COMMIT_TIMEOUT` too. If retries now take longer than half an hour, so must `calm_down`.
 4. Run `self-test`. If a mistake's place in the code is gone, correct it in `faults.tsv`.
 5. Then set "Sync commit" to the commit you looked at.
 
 ## Known findings
 
-All happen in the code at the sync commit, and are not fixed.
+It happens in the code at the sync commit, and is not fixed.
 
-1. **A message written while the members change gets lost, and says "Delivered"** (`overtaken-by-a-change`, `delivered-to-nobody`). Saro adds Mira. Two minutes later the change takes effect, first for Saro and a moment later for Raya. What Raya writes in between is from the old epoch, and `handle_mls_protocol_msg` drops it on Saro's side ("dropping message from past epoch"). SDS has acknowledged it by then, so Raya sees "Delivered" and nothing sends it again. One second of delay is enough, and the gap is as long as somebody's device was offline.
-2. **A group can split for good** (`chat-stays-broken`, `wrong-member-list`). Two members each add somebody, and one of the two hears of the other's change only after it took effect. Each side goes on with its own change. Two requests for repair did not mend it. In a split of two against two, the members in the example are not even told.
-3. **An addition can come to nothing without a word** (`invitation-dropped`). If two members add somebody at once, one addition is dropped (`drop_expired_deferred_commits`). The call had returned `Ok`. This is the cause of finding 1 of `verify-chat-privacy` too.
-4. **A lost invitation is never sent again** (`wrong-member-list`). Everyone sees Mira on the member list, but Mira has no chat.
-5. **In a direct chat, a lost message stays lost** (`never-arrives`). DirectV1 sends once. The author gets no error, and no "Delivered" either.
+1. **In a direct chat, a message that had to be sent again can show up after a newer one** (`out-of-order`). DirectV1 names earlier messages in each payload, but nothing holds a message back until they have arrived.
 
 ### When a finding is fixed
 
@@ -106,7 +102,7 @@ It takes for granted:
 
 It leaves out:
 
-- Restarts. Chats live in memory, so a restart ends them.
+- Restarts. `core/integration_tests_core/tests/test_restart.rs` tests some.
 - What lies above `Core`: the `ChatClient` thread, chat_module, and the apps.
 - Full buffers (500 messages) and more than one person's worth of messages at a time.
 - Repair by asking another member (`group_retry_readd`), GroupV2 and DirectV2.

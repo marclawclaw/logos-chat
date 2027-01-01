@@ -437,7 +437,7 @@ impl World {
 
     /// Everybody is online and time passes, longer than all retries of the code take.
     pub fn calm_down(&mut self) {
-        for _ in 0..16 {
+        for _ in 0..32 {
             (0..NAMES.len()).for_each(|who| self.hear(who));
             (0..NAMES.len()).for_each(|who| self.wait(who, Duration::from_secs(61)));
         }

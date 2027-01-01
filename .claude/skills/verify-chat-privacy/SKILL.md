@@ -27,7 +27,7 @@ It does if it changes one of these.
 | `core.rs`: `group_signers`; `identity.rs`: `require_valid`; `mls_utils.rs`: `validate_keypackage` | The member list, and who may be on it |
 | `inbox_v2.rs` | Invitations |
 
-Sync commit: `09ce399cdfa361e54063bdb8477de77ef5363fbe`
+Sync commit: `1232d67019acf7e2f0452b31a6d31d55b3c02295`
 
 Covered: `core/conversations/src/conversation`
 Covered: `core/conversations/src/core.rs`

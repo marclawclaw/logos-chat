@@ -2,3 +2,8 @@
 lost messages are not sent again	lossy-network-without-a-store	never-arrives	core/conversations/src/conversation/group_v3/sds_channel.rs	s/^                Event::Resend(record) => {/                Event::Resend(_) => {}\n                #[allow(unreachable_patterns)]\n&/
 messages from a later epoch are thrown away	write-while-somebody-joins	never-arrives	core/conversations/src/conversation/group_v3/handlers.rs	s/self\.later_epoch_msgs\.push((message_id, protocol_message))/drop((message_id, protocol_message))/
 a message is shown twice	lossy-network	shown-twice	core/conversations/src/conversation/group_v3/handlers.rs	s/observations: content\.into_iter()/&.flat_map(|c| [c.clone(), c])/
+messages from before a change are thrown away	write-while-somebody-joins	overtaken-by-a-change	core/conversations/src/conversation/group_v3/handlers.rs	s/!self\.past_epochs\.holds(.*))$/true)/
+a lost invitation is not sent again	invitation-lost	wrong-member-list	core/conversations/src/conversation/group_v3/invitations.rs	s/^            due\.push(invitation\.envelope\.clone());//
+a dropped addition is not sent again	two-add-different-people	invitation-dropped	core/conversations/src/conversation/group_v3.rs	s/= data\.due_additions(cx\.services);/= Vec::<SignerKey>::new();/
+a lost direct message is not sent again	direct-on-a-lossy-network	never-arrives	core/conversations/src/conversation/unacked.rs	s/^            due\.push(payload\.envelope\.clone());//
+a split group does not mend	two-add-different-people	chat-stays-broken	core/conversations/src/conversation/group_v3/readd.rs	s/^        self\.publish_external(cx, GroupV3External::sealed(msg))?;//
