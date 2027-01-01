@@ -158,6 +158,7 @@ It speaks the same protocol as the original. A change that alters what goes over
 | Change | On the network |
 |---|---|
 | `message-types` encodes a body of any content type (`encode_content`), and keeps the body when it decodes a type it does not know | Same envelope as the original |
+| `message-types` can give a message a timer (`encode_timed`), for disappearing messages. Removing the message is up to the application | One more field in the envelope, `timer`. The original skips it: it shows the message, and keeps it |
 | Conversations are kept in the store and loaded when a client opens (upstream's draft #409), and a client reopens without its registry | Nothing |
 | `create_direct_conversation_v2` makes a direct conversation that reports delivery. `create_direct_conversation` still makes the kind that every released version reads | Upstream's own DirectV2. No released version reads it, its development version does |
 | Invitations, and everything in a direct conversation, are sent again until the other side shows that it has them. The sender waits longer each time, and gives up in the end | The same bytes again. Released versions ignore them, but 0.4.1 logs an error for each |

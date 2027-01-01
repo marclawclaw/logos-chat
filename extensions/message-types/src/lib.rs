@@ -14,8 +14,8 @@
 //!
 //! Interim format; the standard track ([246/CONTENT-TYPES]) is expected to
 //! replace it. The public surface ([`Message`], [`MessageContent`],
-//! [`ContentId`], [`encode_text`], [`encode_reply`], [`encode_content`],
-//! [`decode`]) is the facade meant to survive that swap.
+//! [`ContentId`], [`Timer`], [`encode_text`], [`encode_reply`], [`encode_content`],
+//! [`encode_timed`], [`decode`]) is the facade meant to survive that swap.
 //!
 //! Wire: `[0xC7, 0x7E, version, CBOR envelope]`.
 //!
@@ -89,6 +89,19 @@ pub struct Message {
     /// Id of the replied-to content. A top-level field, not a distinct type,
     /// so it composes with any body.
     pub in_reply_to: Option<ContentId>,
+    /// Set when the message is to disappear. A top-level field on the same
+    /// terms: a receiver that does not know it shows the body, and keeps it.
+    pub timer: Option<Timer>,
+}
+
+/// How long a message stays once it was read. Not part of the original format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timer {
+    /// How long, as its sender says: nothing has checked that it is more than 0.
+    pub seconds: u32,
+    /// When somebody chose this timer for the conversation, in milliseconds
+    /// since the Unix epoch, so that whoever missed the choice learns the latest.
+    pub set_at: u64,
 }
 
 /// A decoded message body. Every variant past [`Self::Text`] is still
@@ -167,6 +180,25 @@ pub fn encode_content(
         content: content.to_vec(),
         in_reply_to: in_reply_to.cloned(),
         fallback: fallback.map(str::to_owned),
+        timer: None,
+    })
+}
+
+/// [`encode_content`], for a message that is to disappear. Text, as [`TEXT`],
+/// has no `fallback`.
+pub fn encode_timed(
+    content_type: &str,
+    content: &[u8],
+    in_reply_to: Option<&ContentId>,
+    fallback: Option<&str>,
+    timer: Timer,
+) -> Result<Vec<u8>, Error> {
+    encode(&Envelope {
+        content_type: content_type.to_owned(),
+        content: content.to_vec(),
+        in_reply_to: in_reply_to.cloned(),
+        fallback: fallback.map(str::to_owned),
+        timer: Some(timer),
     })
 }
 
@@ -178,6 +210,7 @@ pub fn decode(bytes: &[u8]) -> Message {
         return Message {
             content: decode_legacy(bytes),
             in_reply_to: None,
+            timer: None,
         };
     };
 
@@ -187,6 +220,7 @@ pub fn decode(bytes: &[u8]) -> Message {
             return Message {
                 content: MessageContent::UnsupportedFormat { version },
                 in_reply_to: None,
+                timer: None,
             };
         }
         // None below ours exist yet. When VERSION bumps, decode prior versions
@@ -195,6 +229,7 @@ pub fn decode(bytes: &[u8]) -> Message {
             return Message {
                 content: MessageContent::Malformed,
                 in_reply_to: None,
+                timer: None,
             };
         }
     }
@@ -203,6 +238,7 @@ pub fn decode(bytes: &[u8]) -> Message {
         return Message {
             content: MessageContent::Malformed,
             in_reply_to: None,
+            timer: None,
         };
     };
 
@@ -211,6 +247,7 @@ pub fn decode(bytes: &[u8]) -> Message {
         content,
         in_reply_to,
         fallback,
+        timer,
     } = envelope;
 
     let content = match content_type.as_str() {
@@ -225,6 +262,7 @@ pub fn decode(bytes: &[u8]) -> Message {
     Message {
         content,
         in_reply_to,
+        timer,
     }
 }
 
@@ -243,6 +281,8 @@ struct Envelope {
     in_reply_to: Option<ContentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fallback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timer: Option<Timer>,
 }
 
 impl Envelope {
@@ -252,6 +292,7 @@ impl Envelope {
             content: body.as_bytes().to_vec(),
             in_reply_to,
             fallback: None,
+            timer: None,
         }
     }
 }
@@ -321,6 +362,7 @@ mod tests {
                 content: b"<poll>".to_vec(),
                 in_reply_to: None,
                 fallback: Some("sent a poll".into()),
+                timer: None,
             },
         );
         let msg = decode(&bytes);
@@ -350,6 +392,7 @@ mod tests {
                     fallback: Some("sent an image".into()),
                 },
                 in_reply_to: Some(target),
+                timer: None,
             }
         );
     }
@@ -363,6 +406,7 @@ mod tests {
                 content: b"<poll>".to_vec(),
                 in_reply_to: None,
                 fallback: None,
+                timer: None,
             },
         );
         assert_eq!(
@@ -440,6 +484,45 @@ mod tests {
         assert_eq!(
             decode(&bytes).content,
             MessageContent::Text("still readable".into())
+        );
+    }
+
+    #[test]
+    fn a_timer_goes_with_any_body_and_is_absent_otherwise() {
+        let timer = Timer {
+            seconds: 3600,
+            set_at: 1_798_800_000_000,
+        };
+        let id = ContentId::new("m1");
+
+        let text = decode(&encode_timed(TEXT, b"gone soon", Some(&id), None, timer).unwrap());
+        assert_eq!(text.content, MessageContent::Text("gone soon".into()));
+        assert_eq!((text.in_reply_to, text.timer), (Some(id), Some(timer)));
+
+        let image = decode(&encode_timed("image/webp", b"\x00", None, None, timer).unwrap());
+        assert_eq!(image.timer, Some(timer));
+        assert_eq!(decode(&encode_text("stays").unwrap()).timer, None);
+        assert_eq!(decode(b"stays").timer, None);
+    }
+
+    /// What the original reads of a message with a timer: the body.
+    #[test]
+    fn a_reader_without_timers_still_reads_the_body() {
+        #[derive(Deserialize)]
+        struct Original {
+            content_type: String,
+            #[serde(with = "serde_bytes")]
+            content: Vec<u8>,
+        }
+        let timer = Timer {
+            seconds: 60,
+            set_at: 1,
+        };
+        let bytes = encode_timed(TEXT, b"hi", None, None, timer).unwrap();
+        let read: Original = ciborium::from_reader(&bytes[HEADER_LEN..]).unwrap();
+        assert_eq!(
+            (read.content_type.as_str(), &read.content[..]),
+            (TEXT, &b"hi"[..])
         );
     }
 
