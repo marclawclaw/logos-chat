@@ -20,11 +20,17 @@ use super::roles::{Standing, participant_of};
 use super::{DeferredCommit, GroupV3ConvoData, SyncStatus, devices, readd};
 
 /// How often we ask whether an account revoked a member.
+#[cfg(not(feature = "test-fast-commits"))]
 const REVOCATION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(feature = "test-fast-commits")]
+const REVOCATION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long each admin leaves the removal of a revoked signer to the one before it, so that the
 /// admins don't all commit at once. Long enough to receive that commit.
+#[cfg(not(feature = "test-fast-commits"))]
 const REVOCATION_TURN: Duration = Duration::from_secs(60);
+#[cfg(feature = "test-fast-commits")]
+const REVOCATION_TURN: Duration = Duration::from_secs(3);
 
 /// How long we remember a removal that took effect. A fork can undo it: the branch we are
 /// re-added to may still have the member.
