@@ -8,9 +8,9 @@
 //!   from those who refuse it, so with one in the group everybody follows the commit.
 //! - A commit is judged against the epoch it was made in, on arrival, and only on what every
 //!   member holds at that epoch: each must come to the same verdict, or the group splits.
-//! - Only an admin, or the admin's account itself, can seat a leaf under an admin's name. So a leaf that carries one is an
-//!   admin's, and its commits need no word from the auth service, whose answers differ by member
-//!   and hour.
+//! - Only an admin, or the admin's account itself, can seat a leaf under an admin's name. So a leaf
+//!   that carries one is an admin's, and its commits need no word from the auth service, whose
+//!   answers differ by member and hour.
 //! - A repair removes a leaf too, and so does answering a member who left, whoever makes the
 //!   commit. It then carries the request the leaf's owner signed for it, in a proposal of our own.
 //! - Any member may add another installation of an account that is seated, an admin's too, where
