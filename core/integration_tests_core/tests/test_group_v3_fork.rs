@@ -300,3 +300,35 @@ fn an_evenly_split_group_mends_itself() {
         );
     }
 }
+
+/// Saro adds Pax while Raya adds Mira, and each finalizes only their own commit. The side that
+/// moves brings along whom it added, without anybody's app asking.
+#[test]
+fn whoever_was_added_during_a_split_is_brought_over() {
+    for _ in 0..3 {
+        let (mut h, convo) = group_of_saro_and_raya();
+        h.tolerate_inbound_errors();
+        let (pax, mira) = (h.pax().account(), h.mira().account());
+        for i in 0..2 {
+            h.client_mut(i)
+                .ds()
+                .reject_publishes(|e| group_v3_wire::is_commit(&e.data));
+        }
+        h.saro().group_add_participants(&convo, &[pax]).unwrap();
+        h.raya().group_add_participants(&convo, &[mira]).unwrap();
+        settle(&mut h);
+        for i in 0..2 {
+            h.client_mut(i).ds().accept_all_publishes();
+        }
+        for i in 0..4 {
+            h.client_mut(i).send_content(&convo, b"hello").unwrap();
+        }
+        h.process_until_within("all four together", Duration::from_secs(3600), |h| {
+            (0..4).all(|i| {
+                let client = h.client(i);
+                client.group_signers(&convo).unwrap().len() == 4
+                    && client.convo_status(&convo).unwrap() == ConvoStatus::Healthy
+            })
+        });
+    }
+}

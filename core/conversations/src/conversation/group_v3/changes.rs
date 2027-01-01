@@ -267,7 +267,9 @@ impl GroupV3ConvoData {
             outcome.observations.push(Observation::DetailsChanged);
         }
         let seated: Vec<SignerKey> = self.signer_keys();
-        invited.retain(|signer| !seated.contains(&signer.signer));
+        // The rest we invite again.
+        invited
+            .retain(|signer| !seated.contains(&signer.signer) && !self.wants_added(&signer.signer));
         if !invited.is_empty() {
             outcome.observations.push(Observation::InviteLost(invited));
         }

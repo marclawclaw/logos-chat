@@ -1,5 +1,5 @@
 //! What each `StateOps` call does unless a state overrides it.
-use crate::conversation::MessageId;
+use crate::conversation::{MessageId, mls_groups};
 use crate::service_context::TxContext;
 use crate::{ChatError, ExternalServices, SignerKey, SignerRef};
 
@@ -14,7 +14,9 @@ pub(super) fn add_signer<S: ExternalServices>(
     let Some(invites) = data.stage_add(cx, signers)? else {
         return Ok(StateUpdate::stay(()));
     };
+    let invited = mls_groups::pending_signers(&data.mls_group)?;
     data.defer_pending_commit(cx.services, invites)?;
+    data.want_added(cx.services, &invited);
     Ok(StateUpdate::stay(()))
 }
 
@@ -30,7 +32,8 @@ pub(super) fn remove_signer<S: ExternalServices>(
         .map(|m| m.index)
         .collect();
     if leaves.is_empty() {
-        return Err(ChatError::NotAGroupMember);
+        data.withdraw_addition(signers)?;
+        return Ok(StateUpdate::stay(()));
     }
 
     let (commit_msg, _welcome, _) = data
@@ -41,6 +44,7 @@ pub(super) fn remove_signer<S: ExternalServices>(
     data.send_pending_commit(cx, commit_msg)?;
     data.defer_pending_commit(cx.services, vec![])?;
     data.want_removed(signers);
+    data.additions.forget(signers);
     Ok(StateUpdate::stay(()))
 }
 

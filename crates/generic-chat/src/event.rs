@@ -108,9 +108,8 @@ pub enum Event {
         change: GroupChange,
         reason: ChangeFailure,
     },
-    /// Another member's change won over this client's invite, so these accounts were not added.
-    /// Nothing invites them again: call
-    /// [`ChatClient::add_group_participants`](crate::ChatClient::add_group_participants).
+    /// Another member's change won over this client's invite, and since then only an admin may
+    /// invite these accounts, so they were not added. Nothing invites them again.
     InviteLost {
         convo_id: Arc<str>,
         accounts: Vec<AccountAddr>,

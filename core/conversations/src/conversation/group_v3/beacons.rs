@@ -349,6 +349,22 @@ impl Beacons {
             .map(|(.., signer)| SignerKey::from(signer))
     }
 
+    /// How many signed a beacon for the state we are in, other than the `gone`.
+    pub(super) fn still_with_us(&self, gone: &[Vec<u8>]) -> usize {
+        let Some((epoch, id)) = self.states.back() else {
+            return 0;
+        };
+        let signers: BTreeSet<_> = self
+            .heard(*epoch)
+            .filter(|(heard, ..)| heard == id)
+            .map(|(.., signer)| signer)
+            .collect();
+        signers
+            .iter()
+            .filter(|signer| !gone.iter().any(|key| key == *signer))
+            .count()
+    }
+
     /// Every `(branch id, advertised key, signer)` we verified at `epoch`.
     fn heard(&self, epoch: u64) -> impl Iterator<Item = (&str, &[u8], &[u8])> {
         self.store

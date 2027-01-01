@@ -9,7 +9,7 @@ use crate::service_context::{ServiceContext, TxContext};
 use crate::{AddressedEnvelope, ChatError, ConvoOutcome, ExternalServices, Observation};
 
 use super::send::Outgoing;
-use super::{GroupV3ConvoData, readd, removals, trace};
+use super::{GroupV3ConvoData, additions, readd, removals, trace};
 
 /// A commit that has been generated, but not applied. Commits are either `Pending` created by this member, or `Staged`.
 /// PendingCommits are grouped with the outbound payloads, so that welcomes are not sent until the commit is finalized.
@@ -90,11 +90,17 @@ impl GroupV3ConvoData {
                     .pending_commit()
                     .map(|commit| removals::invited_signers(commit, &readded))
                     .unwrap_or_default();
+                let removed = self
+                    .mls_group
+                    .pending_commit()
+                    .map(|commit| additions::removed_signers(&self.mls_group, commit))
+                    .unwrap_or_default();
                 self.mls_group
                     .merge_pending_commit(&cx.mls())
                     .map_err(ChatError::generic)?;
                 self.note_readds(readded);
                 self.forgive_invited(&invited);
+                self.additions.forget(&removed.iter().collect::<Vec<_>>());
                 payloads
             }
             DeferredCommit::Staged(commit) => {
@@ -103,11 +109,13 @@ impl GroupV3ConvoData {
                 }
                 let readded = readd::readded_signers(&self.mls_group, &commit);
                 let invited = removals::invited_signers(&commit, &readded);
+                let removed = additions::removed_signers(&self.mls_group, &commit);
                 self.mls_group
                     .merge_staged_commit(&cx.mls(), commit)
                     .map_err(ChatError::generic)?;
                 self.note_readds(readded);
                 self.forgive_invited(&invited);
+                self.additions.forget(&removed.iter().collect::<Vec<_>>());
                 vec![]
             }
         };
