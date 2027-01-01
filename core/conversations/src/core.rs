@@ -1,6 +1,7 @@
 pub(crate) mod conversation_list;
 
 use crate::causal_history::{DeliveryAck, MissingMessage};
+use crate::conversation::mls_extensions::{ConvoMetaInfo, Roles};
 use crate::conversation::mls_groups::mint_convo_id;
 use crate::conversation::{
     ConversationIdRef, ConvoStatus, DirectV1Convo, DirectV2Convo, GroupV1Convo, GroupV2Convo,
@@ -12,7 +13,7 @@ use crate::service_context::{ConvoContext, ExternalServices, ServiceContext};
 use crate::service_traits::AuthService;
 use crate::storage::Namespace;
 use crate::tracked_delivery::TrackedDelivery;
-use crate::types::{ConvoMetadata, DebugData};
+use crate::types::{ConvoMetadata, DebugData, GroupChange, GroupRoles, InvitePolicy};
 use crate::{
     Clock, DeliveryInfo, DeliveryService, GroupV2Config, IdentityProvider, KvStore, Observation,
     PublishReceipt, RegistrationService, WakeupService,
@@ -176,6 +177,13 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         self.pq_inbox.register(&mut self.services, &self.store)
     }
 
+    /// [`Self::register_keypackage`] as a client that knows no roles makes it.
+    #[cfg(feature = "test-support")]
+    pub fn register_keypackage_without_roles(&mut self) -> Result<(), ChatError> {
+        self.pq_inbox
+            .register_without_roles(&mut self.services, &self.store)
+    }
+
     pub fn create_direct_convo(
         &mut self,
         participants: ParticipantId,
@@ -276,11 +284,37 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         Ok(convo_id)
     }
 
+    /// Creates a GroupV3 conversation whose one admin is this client's participant, and in which
+    /// everybody may add people.
     pub fn create_group_convo_v3(
         &mut self,
         participants: &[ParticipantId],
         name: &str,
         desc: &str,
+    ) -> Result<ConversationId, ChatError> {
+        let roles = Roles {
+            admins: [self.services.mls_identity.participant_id()].into(),
+            invite_policy: InvitePolicy::Everyone,
+        };
+        let info = ConvoMetaInfo::new(name, desc).with_roles(Some(roles));
+        self.create_group_v3(participants, &info)
+    }
+
+    /// A GroupV3 conversation without roles, as the original makes it.
+    #[cfg(feature = "test-support")]
+    pub fn create_group_convo_v3_without_roles(
+        &mut self,
+        participants: &[ParticipantId],
+        name: &str,
+        desc: &str,
+    ) -> Result<ConversationId, ChatError> {
+        self.create_group_v3(participants, &ConvoMetaInfo::new(name, desc))
+    }
+
+    fn create_group_v3(
+        &mut self,
+        participants: &[ParticipantId],
+        info: &ConvoMetaInfo,
     ) -> Result<ConversationId, ChatError> {
         let signers = self.get_signers_for_participants(participants)?;
         let convo_id = mint_convo_id(&self.services.crypto);
@@ -290,7 +324,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             .services
             .for_convo(&self.store, namespace, &convo_id)
             .recording(GroupV3Convo::TYPE_NAME);
-        let convo = GroupV3Convo::new(&mut cx, name, desc, &signers)?;
+        let convo = GroupV3Convo::new(&mut cx, info, &signers)?;
         self.register_convo(namespace, ConvoTypeOwned::Group(Box::new(convo)))?;
 
         Ok(convo_id)
@@ -317,6 +351,56 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
                 convo.id().into(),
                 "Add Member".into(),
             )),
+        })
+    }
+
+    /// Changes a group's name, description, a member's role or who may invite, for everybody in
+    /// the group. Only an admin may, and only a GroupV3 group has these.
+    ///
+    /// Returns once the change is queued. It takes effect when its commit lands, up to two minutes
+    /// later, and is made again when another member's commit wins.
+    /// [`Observation::ChangeSettled`] says whether it was made in the end. A later change to the
+    /// same thing replaces it, and nothing more is said of it.
+    pub fn group_change(&mut self, convo_id: &str, change: GroupChange) -> Result<(), ChatError> {
+        self.with_convo(convo_id, |convo, cx| match convo {
+            ConvoTypeOwned::Group(group_convo) => group_convo.change(cx, change),
+            ConvoTypeOwned::Direct(convo) => Err(ChatError::UnsupportedFunction(
+                convo.id().into(),
+                "Change details".into(),
+            )),
+        })
+    }
+
+    /// Who the group's admins are, and who may invite.
+    pub fn group_roles(&self, convo_id: &str) -> Result<GroupRoles, ChatError> {
+        match self.cached_convos.get(convo_id).map(|scoped| &scoped.convo) {
+            Some(ConvoTypeOwned::Group(group_convo)) => group_convo.roles(),
+            Some(ConvoTypeOwned::Direct(_)) => Err(ChatError::UnsupportedFunction(
+                convo_id.into(),
+                "Roles".into(),
+            )),
+            None => Err(ChatError::NoConvo(convo_id.into())),
+        }
+    }
+
+    /// Changes asked for here with [`Self::group_change`] and not yet settled, oldest first.
+    pub fn group_pending_changes(&self, convo_id: &str) -> Result<Vec<GroupChange>, ChatError> {
+        match self.cached_convos.get(convo_id).map(|scoped| &scoped.convo) {
+            Some(ConvoTypeOwned::Group(group_convo)) => Ok(group_convo.pending_changes()),
+            Some(ConvoTypeOwned::Direct(_)) => Ok(Vec::new()),
+            None => Err(ChatError::NoConvo(convo_id.into())),
+        }
+    }
+
+    /// Have this client commit what the group's roles forbid it, as an altered one could.
+    #[cfg(feature = "test-support")]
+    pub fn group_ignore_roles(&mut self, convo_id: &str) -> Result<(), ChatError> {
+        self.with_convo(convo_id, |convo, _| match convo {
+            ConvoTypeOwned::Group(group_convo) => {
+                group_convo.ignore_roles();
+                Ok(())
+            }
+            ConvoTypeOwned::Direct(_) => Err(ChatError::NoConvo(convo_id.to_string())),
         })
     }
 

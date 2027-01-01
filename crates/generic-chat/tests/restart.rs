@@ -13,9 +13,9 @@ use integration_tests_core::AcceptAllAuth;
 use logos_account::AccountAddr;
 use logos_generic_chat::{
     AddressedEnvelope, ChatClient, ChatClientBuilder, ClientError, ConversationClass, DbKey,
-    DeliveryMsgId, DeliveryService, Event, GroupMetadata, IdentityProvider, InboundPayload,
-    Installation, PendingInstallation, PublishedId, RegistrationService, SqliteStore,
-    StorageConfig, Transport,
+    DeliveryMsgId, DeliveryService, Event, GroupChange, GroupMetadata, IdentityProvider,
+    InboundPayload, Installation, InvitePolicy, PendingInstallation, PublishedId,
+    RegistrationService, Role, SqliteStore, StorageConfig, Transport,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -424,4 +424,63 @@ fn only_a_client_opened_before_opens_without_its_registry() {
     let mut saro = world.open("saro");
     both_directions_work(&convo, &mut saro, &mut raya);
     assert!(world.try_open("pax").is_err());
+}
+
+/// Saro renames the group and makes Raya an admin, and each hears of it. Both restart, and Raya
+/// uses her role.
+#[test]
+fn a_groups_name_and_roles_survive_a_restart() {
+    let world = World::new();
+    let mut saro = world.open("saro");
+    let raya = world.open("raya");
+    let (saro_addr, raya_addr) = (saro.addr(), raya.addr());
+    let convo = saro
+        .client
+        .create_group_conversation(&[&raya_addr], GroupMetadata::new("weekend", ""))
+        .unwrap();
+    raya.wait_for_start();
+    let roles = raya.client.group_roles(&convo).unwrap();
+    assert_eq!(roles.admins, [saro_addr.parse().unwrap()]);
+
+    let sailing = GroupMetadata::new("sailing", "trip");
+    saro.client
+        .set_group_metadata(&convo, sailing.clone())
+        .unwrap();
+    saro.client
+        .set_member_role(&convo, &raya_addr, Role::Admin)
+        .unwrap();
+    let expected = [
+        GroupChange::Metadata(sailing),
+        GroupChange::Role {
+            account: raya_addr.parse().unwrap(),
+            role: Role::Admin,
+        },
+    ];
+    for change in expected {
+        saro.wait_for("GroupChangeMade", |e| match e {
+            Event::GroupChangeMade { change: made, .. } if made == change => Some(()),
+            _ => None,
+        });
+    }
+    for _ in 0..2 {
+        raya.wait_for("ConversationDetailsChanged", |e| {
+            matches!(e, Event::ConversationDetailsChanged { .. }).then_some(())
+        });
+    }
+
+    drop((saro, raya));
+    let saro = world.open("saro");
+    let mut raya = world.open("raya");
+    for open in [&saro, &raya] {
+        assert_eq!(open.client.group_metadata(&convo).unwrap().name, "sailing");
+        assert_eq!(open.client.group_roles(&convo).unwrap().admins.len(), 2);
+    }
+    raya.client
+        .set_invite_policy(&convo, InvitePolicy::Admins)
+        .unwrap();
+    saro.wait_for("ConversationDetailsChanged", |e| {
+        matches!(e, Event::ConversationDetailsChanged { .. }).then_some(())
+    });
+    let roles = saro.client.group_roles(&convo).unwrap();
+    assert_eq!(roles.invite_policy, InvitePolicy::Admins);
 }

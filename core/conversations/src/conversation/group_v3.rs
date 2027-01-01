@@ -3,10 +3,11 @@
 //
 // Invariants:
 //  - Signers are not allowed change their SigningKey.
-//  - Everyone is an "Admin"
+//  - A member commits only what its participant's role allows, see `roles`.
 //
 
 mod beacons;
+mod changes;
 mod commits;
 mod debug_data;
 mod debug_events;
@@ -17,6 +18,7 @@ mod handlers;
 pub mod inspect;
 mod payloads;
 mod readd;
+mod roles;
 mod sds_channel;
 mod sds_fs;
 mod sds_store;
@@ -27,8 +29,8 @@ mod state_store;
 mod sync_state;
 mod trace;
 
+use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -45,8 +47,8 @@ use tracing::field::{Empty, display};
 use tracing::{Span, debug, info, instrument, warn};
 
 use crate::AddressedEnvelope;
-use crate::conversation::direct::DIRECT_NAME;
 use crate::conversation::group_v3::state::Gv3States;
+use crate::conversation::mls_extensions::ConvoMetaInfo;
 use crate::conversation::mls_groups::{self, create_group, group_join_config};
 use crate::conversation::mls_storage::{KeyPackages, MlsAdapter};
 use crate::conversation::mls_trace::record::{ConvoId, Short};
@@ -60,7 +62,8 @@ use crate::service_context::{ConvoContext, ServiceContext, TxContext};
 use crate::utils::{blake2b_hex, hash_size};
 use crate::{
     ChatError, ConvoMetadata, ConvoOutcome, DebugData, DeliveryInfo, DeliveryService,
-    ExternalServices, IdentityProvider, Observation, Signer, SignerKey, WakeupService,
+    ExternalServices, GroupChange, GroupRoles, IdentityProvider, Observation, Signer, SignerKey,
+    WakeupService,
 };
 
 use super::mls_utils::{fetch_key_packages, member_diff, unique};
@@ -69,6 +72,7 @@ use self::beacons::Beacons;
 use self::commits::DeferredCommit;
 use self::debug_data::DebugState;
 use self::payloads::EncryptedSdsMessage;
+use self::roles::Changes;
 use self::sds_channel::{MAX_GROUP_ID_LEN, SDS_TICK_INTERVAL, SdsChannel};
 use self::sds_fs::{ReliabilityKeys, WelcomeKeys};
 use self::send::Outgoing;
@@ -110,12 +114,11 @@ impl GroupV3Convo {
     #[instrument(name = "groupv3.new", skip_all, fields(user_id = %cx.services.mls_identity.display_name(), signer = %Short(cx.services.mls_identity.signer_key().as_bytes()), convo = Empty))]
     pub fn new<S: ExternalServices>(
         cx: &mut ConvoContext<'_, S>,
-        name: &str,
-        desc: &str,
+        info: &ConvoMetaInfo,
         signers: &[SignerKey],
     ) -> Result<Self, ChatError> {
         let mut convo = cx.transaction(|cx| {
-            let mut data = GroupV3ConvoData::initialize_group(cx, name, desc)?;
+            let mut data = GroupV3ConvoData::initialize_group(cx, info)?;
             data.add_founding_signers(cx, signers)?;
             let state = Gv3States::initial(&mut data);
             let mut convo = Self { data, state };
@@ -196,6 +199,7 @@ impl GroupV3Convo {
             }
             if let Some(held) = &held {
                 forget_held_group(cx.kv, held, &data.mls_group)?;
+                data.changes = state_store::held_changes(cx.kv)?;
                 cx.services.readd_pending.remove(&data.convo_id);
                 info!(convo = %data.convo_id, "a Welcome replaced a group we held");
             }
@@ -237,16 +241,9 @@ impl GroupV3Convo {
     }
 
     /// Whether the group is what a DirectV2 invites its peer to: two participants under
-    /// [`DIRECT_NAME`]. Only a display hint, as any group of two can take that name.
+    /// [`DIRECT_NAME`], without roles. Only a display hint, as any group of two can take that name.
     pub(crate) fn is_direct(&self) -> bool {
-        let group = &self.data.mls_group;
-        let is_named = mls_groups::metadata(group)
-            .is_some_and(|meta| meta.name == DIRECT_NAME && meta.desc.is_empty());
-        let participants = mls_groups::signers(group).map(|signers| {
-            let ids = signers.into_iter().map(|signer| signer.participant_id);
-            ids.collect::<HashSet<_>>().len()
-        });
-        is_named && matches!(participants, Ok(2))
+        self.data.is_direct()
     }
 
     /// Writes what the group keeps outside OpenMLS into its scope. Every transaction ends with it,
@@ -302,16 +299,22 @@ struct GroupV3ConvoData {
     reported_status: ConvoStatus,
     later_epoch_msgs: Vec<(super::MessageId, ProtocolMessage)>,
     debug_data: DebugState,
+    /// Changes to the group's details asked for here and not yet made, oldest first.
+    changes: Vec<GroupChange>,
+    /// Who made a commit we refused, and the epoch they left the group at, oldest first.
+    refused: VecDeque<(Vec<u8>, u64)>,
+    /// Commits what the roles forbid, as an altered client could.
+    #[cfg(feature = "test-support")]
+    ignores_roles: bool,
 }
 
 impl GroupV3ConvoData {
     fn initialize_group<S: ExternalServices>(
         cx: &mut TxContext<'_, S>,
-        name: &str,
-        desc: &str,
+        info: &ConvoMetaInfo,
     ) -> Result<Self, ChatError> {
         // Create MlsGroup
-        let mls_group = create_group(cx, name, desc)?;
+        let mls_group = create_group(cx, info)?;
         let keys = ReliabilityKeys::genesis(&mls_group, &cx.services.crypto)
             .map_err(ChatError::generic)?;
         let convo = Self::from_group(cx.services, mls_group, None, keys)?;
@@ -366,40 +369,12 @@ impl GroupV3ConvoData {
             return Ok(None);
         }
 
-        // `add_members`, built by hand so the Welcome's GroupInfo can carry extensions. The builder
-        // skips `add_members`' state check, and would replace a pending commit.
-        if self.mls_group.pending_commit().is_some() {
-            return Err(ChatError::generic(
-                "cannot add members: a commit is pending",
-            ));
-        }
-        if !self.mls_group.is_active() {
-            return Err(ChatError::generic(
-                "cannot add members: not a member of this group",
-            ));
-        }
-        let joiner_keys = self.channel.joiner_keys_extension(&self.mls_group)?;
-        let bundle = self
-            .mls_group
-            .commit_builder()
-            .propose_adds(key_packages.iter().cloned())
-            .force_self_update(true)
-            .load_psks(&MlsAdapter::Convo(cx.kv))
-            .map_err(ChatError::generic)?
-            .create_group_info_with_extensions([joiner_keys])
-            .map_err(ChatError::generic)?
-            // Only the Welcome's encrypted GroupInfo: an exported one would carry the keys.
-            .create_group_info(false)
-            .build(
-                &cx.services.crypto,
-                &cx.services.crypto,
-                &cx.services.mls_identity,
-                |_| true,
-            )
-            .map_err(ChatError::generic)?
-            .stage_commit(&cx.mls())
-            .map_err(ChatError::generic)?;
-        let (commit_msg, welcome, _) = bundle.into_messages();
+        let changes = Changes {
+            details: self.authorize_add(&key_packages)?,
+            added: key_packages.clone(),
+            ..Changes::default()
+        };
+        let (commit_msg, welcome) = self.stage_changes(cx, changes)?;
         let welcome = welcome.ok_or_else(|| ChatError::generic("an add produced no Welcome"))?;
 
         // Commit sent prior to deferring, as the `StartPoint` must be known prior to creating invites
@@ -445,6 +420,10 @@ impl GroupV3ConvoData {
             reported_status: ConvoStatus::Paused,
             later_epoch_msgs: Vec::with_capacity(MAX_LATER_EPOCH_MSGS),
             debug_data: DebugState::default(),
+            changes: Vec::new(),
+            refused: VecDeque::new(),
+            #[cfg(feature = "test-support")]
+            ignores_roles: false,
         })
     }
 }
@@ -641,7 +620,7 @@ where
         })
     }
 
-    /// Removes a list of signers from the group.
+    /// Removes a list of signers from the group. Only an admin may.
     ///
     /// Caveats:
     ///   - a signer cannot remove themselves from the conversation.
@@ -653,11 +632,38 @@ where
         cx: &mut ConvoContext<'_, S>,
         signers: &[crate::SignerRef],
     ) -> Result<(), ChatError> {
+        self.data.require_admin()?;
         self.transaction(cx, |convo, cx| {
             convo.state.dispatch(&mut convo.data, |state, data| {
                 state.remove_signer(data, cx, signers)
             })
         })
+    }
+
+    fn change(
+        &mut self,
+        cx: &mut ConvoContext<'_, S>,
+        change: GroupChange,
+    ) -> Result<(), ChatError> {
+        self.transaction(cx, |convo, cx| {
+            convo.state.dispatch(&mut convo.data, |state, data| {
+                state.change_details(data, cx, change)
+            })
+        })
+    }
+
+    fn roles(&self) -> Result<GroupRoles, ChatError> {
+        self.data.refuse_direct("Roles")?;
+        Ok(self.data.group_roles())
+    }
+
+    fn pending_changes(&self) -> Vec<GroupChange> {
+        self.data.changes.clone()
+    }
+
+    #[cfg(feature = "test-support")]
+    fn ignore_roles(&mut self) {
+        self.data.ignores_roles = true;
     }
 
     fn request_readd(
@@ -751,7 +757,7 @@ where
                 data.finality
                     .finalized(cx.services.clock.now(), epoch, &data.debug_data)
             {
-                match data.finalize_deferred_commit(cx, &fingerprint) {
+                match data.land_commit(cx, &fingerprint) {
                     Ok(outcome) => {
                         observations.extend(outcome.observations);
                         observations.extend(data.handle_later_epoch_msgs(cx));
@@ -761,6 +767,7 @@ where
                     }
                 }
             }
+            observations.extend(convo.state.advance(data, cx));
 
             let mut outcome = ConvoOutcome {
                 observations,

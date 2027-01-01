@@ -8,9 +8,10 @@
 
 use std::sync::Arc;
 
-use libchat::{ConversationClass, ConvoStatus, SignerKey};
+use libchat::{ChangeFailure, ConversationClass, ConvoStatus, SignerKey};
+use logos_account::AccountAddr;
 
-use crate::AuthenticatedSigner;
+use crate::{AuthenticatedSigner, GroupChange};
 
 /// A discrete chat event.
 ///
@@ -89,6 +90,30 @@ pub enum Event {
     /// A commit changed a conversation's membership.
     ConversationMembersChanged {
         convo_id: Arc<str>,
+    },
+    /// A group's name, description, admins or invite policy changed, whoever changed it. Read them
+    /// again with [`ChatClient::group_metadata`](crate::ChatClient::group_metadata) and
+    /// [`ChatClient::group_roles`](crate::ChatClient::group_roles).
+    ConversationDetailsChanged {
+        convo_id: Arc<str>,
+    },
+    /// A change this client asked for is made.
+    GroupChangeMade {
+        convo_id: Arc<str>,
+        change: GroupChange,
+    },
+    /// A change this client asked for was not made, and will not be.
+    GroupChangeFailed {
+        convo_id: Arc<str>,
+        change: GroupChange,
+        reason: ChangeFailure,
+    },
+    /// Another member's change won over this client's invite, so these accounts were not added.
+    /// Nothing invites them again: call
+    /// [`ChatClient::add_group_participants`](crate::ChatClient::add_group_participants).
+    InviteLost {
+        convo_id: Arc<str>,
+        accounts: Vec<AccountAddr>,
     },
     /// A conversation's [`ConvoStatus`] changed. On [`ConvoStatus::NeedsRepair`]
     /// this member can no longer read part of the group; ask to be re-added with

@@ -5,7 +5,7 @@ use crate::{
     ChatError, ConvoMetadata, DebugData, DeliveryInfo, ExternalServices, MessageId, Signer,
     conversation::{
         ConversationIdRef, Convo, ConvoBase, ConvoStatus, Debuggable, GroupV3Convo, HasStatus,
-        Identified, Typed,
+        Identified, Typed, mls_extensions::ConvoMetaInfo,
     },
     service_context::{ConvoContext, ServiceContext},
 };
@@ -28,7 +28,7 @@ impl DirectV2Convo {
         cx: &mut ConvoContext<'_, S>,
         signers: &[SignerKey],
     ) -> Result<Self, ChatError> {
-        let inner_group = DelegateGroup::new(cx, DIRECT_NAME, "", signers)?;
+        let inner_group = DelegateGroup::new(cx, &ConvoMetaInfo::new(DIRECT_NAME, ""), signers)?;
         Ok(Self { inner_group })
     }
 

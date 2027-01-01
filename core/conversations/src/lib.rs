@@ -44,7 +44,7 @@ pub use storage::{
     IdentityStore, KvPair, KvStore, KvTx, Namespace, Scope, StorageError, StoredInstallation,
 };
 pub use types::{
-    AddressedEnvelope, ConvoMetadata, DebugData, DeliveryInfo, DeliveryMsgId, PublishReceipt,
-    PublishedId,
+    AddressedEnvelope, ChangeFailure, ConvoMetadata, DebugData, DeliveryInfo, DeliveryMsgId,
+    GroupChange, GroupRoles, InvitePolicy, PublishReceipt, PublishedId, Role,
 };
 pub use utils::{hex_trunc, trunc};

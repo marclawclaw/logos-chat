@@ -3,7 +3,7 @@ use tracing::info;
 
 use crate::conversation::MessageId;
 use crate::service_context::TxContext;
-use crate::{ChatError, ExternalServices, SignerKey, SignerRef};
+use crate::{ChatError, ExternalServices, GroupChange, SignerKey, SignerRef};
 
 use super::{GroupV3ConvoData, Gv3States, StateMeta, StateOps, StateUpdate, SyncStatus, defaults};
 
@@ -48,6 +48,15 @@ impl<S: ExternalServices> StateOps<S> for IdleState {
         signers: &[SignerRef],
     ) -> Result<StateUpdate<()>, ChatError> {
         defaults::remove_signer(data, cx, signers)
+    }
+
+    fn change_details(
+        &self,
+        data: &mut GroupV3ConvoData,
+        cx: &mut TxContext<'_, S>,
+        change: GroupChange,
+    ) -> Result<StateUpdate<()>, ChatError> {
+        data.change_details(cx, change).map(StateUpdate::stay)
     }
 
     fn send_content(

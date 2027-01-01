@@ -24,7 +24,7 @@ use tracing::debug;
 
 use crate::conversation::MessageId;
 use crate::service_context::TxContext;
-use crate::{ChatError, ExternalServices, SignerKey, SignerRef};
+use crate::{ChatError, ExternalServices, GroupChange, Observation, SignerKey, SignerRef};
 
 use super::{GroupV3ConvoData, SyncStatus};
 
@@ -51,6 +51,19 @@ pub(super) trait StateOps<S: ExternalServices>: StateMeta {
         Err(ChatError::NotAllowedInState {
             convo_id: data.convo_id.clone(),
             op: "remove_signer",
+            state: self.name(),
+        })
+    }
+
+    fn change_details(
+        &self,
+        data: &mut GroupV3ConvoData,
+        _cx: &mut TxContext<'_, S>,
+        _change: GroupChange,
+    ) -> Result<StateUpdate<()>, ChatError> {
+        Err(ChatError::NotAllowedInState {
+            convo_id: data.convo_id.clone(),
+            op: "change_details",
             state: self.name(),
         })
     }
@@ -146,6 +159,18 @@ impl Gv3States {
             *self = state;
             debug!(from, to = self.name(), "groupv3 state changed");
             self.meta().on_enter(data);
+        }
+    }
+
+    /// Carries on with the work that waits for the group to be quiet.
+    pub(super) fn advance<S: ExternalServices>(
+        &self,
+        data: &mut GroupV3ConvoData,
+        cx: &mut TxContext<'_, S>,
+    ) -> Vec<Observation> {
+        match self {
+            Gv3States::Idle(_) => data.advance_changes(cx),
+            Gv3States::Forked(_) => Vec::new(),
         }
     }
 

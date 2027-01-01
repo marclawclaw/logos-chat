@@ -1,13 +1,15 @@
 use openmls::{
     extensions::ExtensionType,
     prelude::{
-        Capabilities,
+        Capabilities, ProposalType,
         tls_codec::{Deserialize, Error as TlsError, Serialize, Size, VLByteSlice, VLBytes},
     },
 };
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 
-use crate::types::ConvoMetadata;
+use crate::identity::ParticipantId;
+use crate::types::{ConvoMetadata, InvitePolicy};
 
 /// MLS extension type carrying our [`ConvoMetadata`]. In the private-use
 /// range (0xF000–0xFFFF) reserved by RFC 9420 for non-registered extensions.
@@ -17,12 +19,20 @@ pub const GROUP_METADATA_EXTENSION_TYPE: u16 = 0xFF01;
 /// use, like [`GROUP_METADATA_EXTENSION_TYPE`].
 pub const SDS_KEYS_EXTENSION_TYPE: u16 = 0xFF02;
 
+/// MLS proposal type carrying what lets a member who is no admin remove another: the other's own
+/// signed request. Private use, like [`GROUP_METADATA_EXTENSION_TYPE`].
+///
+/// A leaf that lists it as a capability belongs to a client that holds commits to the group's
+/// roles. The roles bind a group only while every leaf does, or members would split over a commit
+/// some of them refuse.
+pub const ROLES_PROPOSAL_TYPE: u16 = 0xFF03;
+
 pub fn capabilities_with_group_metadata() -> Capabilities {
     Capabilities::new(
         None, // default protocol versions
         None, // default ciphersuites
         Some(&[ExtensionType::Unknown(GROUP_METADATA_EXTENSION_TYPE)]),
-        None, // default proposal types
+        Some(&[ProposalType::Custom(ROLES_PROPOSAL_TYPE)]),
         None, // default credential types
     )
 }
@@ -47,11 +57,27 @@ impl TryFrom<u16> for ConvoMetaInfoVersion {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Who may do what in a group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Roles {
+    /// The participants who are admins, every installation of theirs included. One who holds no
+    /// seat counts for nothing.
+    pub admins: BTreeSet<ParticipantId>,
+    pub invite_policy: InvitePolicy,
+}
+
+/// What [`GROUP_METADATA_EXTENSION_TYPE`] carries.
+///
+/// `roles` follow `desc`, where a client that doesn't know them reads no further. An extension of
+/// their own would shut that client out: MLS admits a leaf only if it lists every extension the
+/// group uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConvoMetaInfo {
     version: ConvoMetaInfoVersion,
-    name: String,
-    desc: String,
+    pub name: String,
+    pub desc: String,
+    /// `None` in a group made without roles, and in one whose roles this client can't read.
+    pub roles: Option<Roles>,
 }
 
 impl ConvoMetaInfo {
@@ -60,7 +86,13 @@ impl ConvoMetaInfo {
             version: ConvoMetaInfoVersion::V1,
             name: name.into(),
             desc: desc.into(),
+            roles: None,
         }
+    }
+
+    pub fn with_roles(mut self, roles: Option<Roles>) -> Self {
+        self.roles = roles;
+        self
     }
 
     pub fn to_extension_bytes(&self) -> Vec<u8> {
@@ -83,6 +115,7 @@ impl Size for ConvoMetaInfo {
         (self.version as u16).tls_serialized_len()
             + VLByteSlice(self.name.as_bytes()).tls_serialized_len()
             + VLByteSlice(self.desc.as_bytes()).tls_serialized_len()
+            + self.roles.as_ref().map_or(0, Size::tls_serialized_len)
     }
 }
 
@@ -91,6 +124,9 @@ impl Serialize for ConvoMetaInfo {
         let mut written = (self.version as u16).tls_serialize(writer)?;
         written += VLByteSlice(self.name.as_bytes()).tls_serialize(writer)?;
         written += VLByteSlice(self.desc.as_bytes()).tls_serialize(writer)?;
+        if let Some(roles) = &self.roles {
+            written += roles.tls_serialize(writer)?;
+        }
         Ok(written)
     }
 }
@@ -104,6 +140,63 @@ impl Deserialize for ConvoMetaInfo {
             version,
             name,
             desc,
+            roles: Roles::tls_deserialize(bytes).ok(),
+        })
+    }
+}
+
+impl Roles {
+    /// The admins one after the other, each with its length.
+    fn encoded_admins(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for admin in &self.admins {
+            VLByteSlice(admin.as_bytes())
+                .tls_serialize(&mut out)
+                .expect("writing to a Vec is infallible");
+        }
+        out
+    }
+}
+
+// The invite policy as a byte, then the admins as a length-prefixed list.
+impl Size for Roles {
+    fn tls_serialized_len(&self) -> usize {
+        1 + VLByteSlice(&self.encoded_admins()).tls_serialized_len()
+    }
+}
+
+impl Serialize for Roles {
+    fn tls_serialize<W: Write>(&self, writer: &mut W) -> Result<usize, TlsError> {
+        let policy: u8 = match self.invite_policy {
+            InvitePolicy::Everyone => 0,
+            InvitePolicy::Admins => 1,
+        };
+        let written = policy.tls_serialize(writer)?;
+        Ok(written + VLByteSlice(&self.encoded_admins()).tls_serialize(writer)?)
+    }
+}
+
+impl Deserialize for Roles {
+    fn tls_deserialize<R: Read>(bytes: &mut R) -> Result<Self, TlsError> {
+        let invite_policy = match u8::tls_deserialize(bytes)? {
+            0 => InvitePolicy::Everyone,
+            1 => InvitePolicy::Admins,
+            other => {
+                return Err(TlsError::DecodingError(format!(
+                    "unknown invite policy {other}"
+                )));
+            }
+        };
+        let list: Vec<u8> = VLBytes::tls_deserialize(bytes)?.into();
+        let mut rest = list.as_slice();
+        let mut admins = BTreeSet::new();
+        while !rest.is_empty() {
+            let admin: Vec<u8> = VLBytes::tls_deserialize(&mut rest)?.into();
+            admins.insert(ParticipantId::from(admin.as_slice()));
+        }
+        Ok(Self {
+            admins,
+            invite_policy,
         })
     }
 }
@@ -120,5 +213,46 @@ impl From<ConvoMetaInfo> for ConvoMetadata {
             name: value.name,
             desc: value.desc,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_roles() -> ConvoMetaInfo {
+        let admins = [b"saro".as_slice(), b"raya"].map(ParticipantId::from);
+        ConvoMetaInfo::new("weekend", "trip planning").with_roles(Some(Roles {
+            admins: admins.into(),
+            invite_policy: InvitePolicy::Admins,
+        }))
+    }
+
+    #[test]
+    fn roles_read_back() {
+        let info = with_roles();
+        let bytes = info.to_extension_bytes();
+        assert_eq!(ConvoMetaInfo::from_extension_bytes(&bytes).unwrap(), info);
+    }
+
+    /// A client without roles reads a version, a name and a description, and leaves the rest.
+    #[test]
+    fn a_client_without_roles_reads_the_name() {
+        let bytes = with_roles().to_extension_bytes();
+        let plain = ConvoMetaInfo::new("weekend", "trip planning").to_extension_bytes();
+        assert_eq!(bytes[..plain.len()], plain);
+        assert!(bytes.len() > plain.len());
+        assert_eq!(
+            ConvoMetaInfo::from_extension_bytes(&plain).unwrap().roles,
+            None
+        );
+    }
+
+    #[test]
+    fn roles_that_do_not_read_count_as_none() {
+        let mut bytes = ConvoMetaInfo::new("weekend", "").to_extension_bytes();
+        bytes.extend([7, 0]);
+        let info = ConvoMetaInfo::from_extension_bytes(&bytes).unwrap();
+        assert_eq!((info.name.as_str(), info.roles), ("weekend", None));
     }
 }

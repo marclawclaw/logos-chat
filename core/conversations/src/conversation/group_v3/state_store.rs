@@ -12,7 +12,7 @@ use crate::conversation::mls_utils::EpochFingerprint;
 use crate::conversation::{ConvoStatus, MessageId};
 use crate::kv::ScopedKvStore;
 use crate::service_context::ServiceContext;
-use crate::{ChatError, ExternalServices, IdentityProvider as _};
+use crate::{ChatError, ExternalServices, GroupChange, IdentityProvider as _};
 
 use super::beacons::{Beacons, StoredBeacons};
 use super::commits::DeferredCommit;
@@ -37,6 +37,8 @@ struct StateOut<'a> {
     sync: StoredSyncState,
     later_epoch_msgs: Vec<(&'a MessageId, StoredMlsMessage)>,
     peer_epochs: Vec<(Vec<u8>, BTreeMap<u64, String>)>,
+    changes: &'a [GroupChange],
+    refused: &'a VecDeque<(Vec<u8>, u64)>,
 }
 
 /// The group's state as [`load`] reads it back.
@@ -51,6 +53,11 @@ struct StateIn {
     sync: StoredSyncState,
     later_epoch_msgs: Vec<(MessageId, StoredMlsMessage)>,
     peer_epochs: Vec<(Vec<u8>, BTreeMap<u64, String>)>,
+    // What a store written before these existed leaves empty.
+    #[serde(default)]
+    changes: Vec<GroupChange>,
+    #[serde(default)]
+    refused: VecDeque<(Vec<u8>, u64)>,
 }
 
 /// An MLS message as it travels, without the framing that names its kind.
@@ -77,9 +84,25 @@ pub(super) fn store(kv: ScopedKvStore<'_>, group: &GroupV3Convo) -> Result<(), C
             .map(|(message_id, message)| Ok((message_id, message.try_into()?)))
             .collect::<Result<_, ChatError>>()?,
         peer_epochs: data.debug_data.stored(),
+        changes: &data.changes,
+        refused: &data.refused,
     };
     let bytes = serde_json::to_vec(&state).map_err(ChatError::generic)?;
     Ok(kv.put(STATE_KEY, &bytes)?)
+}
+
+/// The changes the group [`store`] last wrote into `kv` was still to make.
+pub(super) fn held_changes(kv: ScopedKvStore<'_>) -> Result<Vec<GroupChange>, ChatError> {
+    #[derive(Deserialize)]
+    struct Held {
+        #[serde(default)]
+        changes: Vec<GroupChange>,
+    }
+    let Some(bytes) = kv.get(STATE_KEY)? else {
+        return Ok(Vec::new());
+    };
+    let held: Held = serde_json::from_slice(&bytes).map_err(ChatError::generic)?;
+    Ok(held.changes)
 }
 
 /// Rebuilds the group [`store`] last wrote into `kv`, around its MLS group and its SDS channel.
@@ -115,6 +138,10 @@ pub(super) fn load<S: ExternalServices>(
         reported_status: ConvoStatus::Paused,
         later_epoch_msgs,
         debug_data: DebugState::restore(state.peer_epochs),
+        changes: state.changes,
+        refused: state.refused,
+        #[cfg(feature = "test-support")]
+        ignores_roles: false,
     };
     Ok(GroupV3Convo {
         data,

@@ -9,8 +9,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::conversation::{ConversationId, ConvoStatus, MessageId};
-use crate::identity::{AuthenticatedSigner, SignerKey};
-use crate::types::DeliveryMsgId;
+use crate::identity::{AuthenticatedSigner, Signer, SignerKey};
+use crate::types::{ChangeFailure, DeliveryMsgId, GroupChange};
 
 #[derive(Debug, Clone)]
 pub struct Content {
@@ -36,6 +36,16 @@ pub enum Observation {
     Debug(DebugEvent),
     /// The conversation's [`ConvoStatus`] changed, e.g. a fork was detected or cleared.
     StatusChanged(ConvoStatus),
+    /// A commit changed the group's name, description, admins or invite policy.
+    DetailsChanged,
+    /// A change asked for here is made, or can't be made any more.
+    ChangeSettled {
+        change: GroupChange,
+        made: Result<(), ChangeFailure>,
+    },
+    /// Another member's commit won over an invite of ours, so these were not added. Nothing tries
+    /// again.
+    InviteLost(Vec<Signer>),
     /// A re-add we asked for landed: we hold the group again, on the branch
     /// that answered.
     Rejoined,

@@ -161,6 +161,10 @@ It speaks the same protocol as the original. A change that alters what goes over
 | Conversations are kept in the store and loaded when a client opens (upstream's draft #409), and a client reopens without its registry | Nothing |
 | `create_direct_conversation_v2` makes a direct conversation that reports delivery. `create_direct_conversation` still makes the kind that every released version reads | Upstream's own DirectV2. No released version reads it, its development version does |
 | The client says what became of each message it sent (`MessageSent`, `MessageFailed`), and sends one again (`resend_message`) | The same bytes a second time. The original drops the copy |
+| A GroupV3 group can be renamed (`set_group_metadata`) | A commit that replaces the group's metadata extension. The original applies it and shows the new name |
+| A GroupV3 group has admins (`set_member_role`) and a rule for who may invite (`set_invite_policy`). Whoever creates it is its admin, and everybody may invite until an admin says otherwise. A group of the original's has neither until somebody sets them, and everybody in it may do everything | More bytes after the description in the metadata extension. The original joins, reads the name and description, and skips the rest. It knows no roles, so its user can still remove, rename and invite |
+| A member refuses a commit its author had no right to make, as long as everybody in the group runs this version. With the original in the group the roles are advice: every client here keeps to them, but follows what the original commits, because refusing would split the group. Only an admin can bring the original into a group with roles | Key packages and leaves list proposal type `0xFF03`. The original ignores it |
+| A member who is no admin can still repair a forked one | In a group where everybody runs this version, the repair commit also carries the forked member's signed request, in a proposal of type `0xFF03`. The original never gets one |
 
 ## License
 

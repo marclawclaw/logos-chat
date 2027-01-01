@@ -12,7 +12,7 @@ pub use crate::errors::ChatError;
 use crate::identity::{Signer, SignerKey, SignerRef};
 use crate::outcomes::ConvoOutcome;
 use crate::service_context::{ConvoContext, ExternalServices, ServiceContext};
-use crate::types::{ConvoMetadata, DebugData, DeliveryInfo};
+use crate::types::{ConvoMetadata, DebugData, DeliveryInfo, GroupChange, GroupRoles};
 use crate::utils::{blake2b_hex, hash_size};
 pub use direct::convo_types::*;
 pub use group_v1::GroupV1Convo;
@@ -161,6 +161,34 @@ pub(crate) trait GroupConvo<S: ExternalServices>: Convo<S> + std::fmt::Debug + S
         cx: &mut ConvoContext<'_, S>,
         signer: &[SignerRef],
     ) -> Result<(), ChatError>;
+
+    /// Changes the group's details for everybody in it.
+    fn change(
+        &mut self,
+        _cx: &mut ConvoContext<'_, S>,
+        _change: GroupChange,
+    ) -> Result<(), ChatError> {
+        Err(ChatError::UnsupportedFunction(
+            self.id().into(),
+            "Change details".into(),
+        ))
+    }
+
+    fn roles(&self) -> Result<GroupRoles, ChatError> {
+        Err(ChatError::UnsupportedFunction(
+            self.id().into(),
+            "Roles".into(),
+        ))
+    }
+
+    /// Changes asked for here and not yet settled, oldest first.
+    fn pending_changes(&self) -> Vec<GroupChange> {
+        Vec::new()
+    }
+
+    /// Commit what the roles forbid from here on, as an altered client could.
+    #[cfg(feature = "test-support")]
+    fn ignore_roles(&mut self) {}
 
     /// Ask to be re-added after a fork. `next_answerer` asks the next member.
     fn request_readd(

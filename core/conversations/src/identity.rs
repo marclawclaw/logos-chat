@@ -109,7 +109,9 @@ pub enum SignerError {
 
 /// The participant an installation acts for. Opaque to the core; the client decides
 /// what it encodes.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct ParticipantId(Vec<u8>);
 
 impl ParticipantId {

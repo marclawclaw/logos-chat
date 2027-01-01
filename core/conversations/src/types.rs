@@ -2,6 +2,7 @@ use std::fmt::Debug;
 
 use serde::{Deserialize, Serialize};
 
+use crate::identity::ParticipantId;
 use crate::proto::{self, Message};
 
 // Public type definitions
@@ -119,6 +120,85 @@ impl AddressedEncryptedPayload {
 pub struct ConvoMetadata {
     pub name: String,
     pub desc: String,
+}
+
+/// Who may add people to a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvitePolicy {
+    Everyone,
+    Admins,
+}
+
+/// What a participant may do in a group. Admins remove people, change the group's name,
+/// description and invite policy, and pick the admins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    Admin,
+    Member,
+}
+
+/// A group's roles, as they stand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRoles {
+    /// The admins who are in the group. Everybody in it, when the group has no roles or the last
+    /// of its admins is gone.
+    pub admins: Vec<ParticipantId>,
+    pub invite_policy: InvitePolicy,
+    /// Whether every member's client refuses a change its author had no right to make. `false`
+    /// while someone is in the group whose client knows no roles: that client can still make any
+    /// change, and the group follows it rather than split.
+    pub is_enforced: bool,
+}
+
+impl GroupRoles {
+    pub fn role_of(&self, participant: &ParticipantId) -> Role {
+        if self.admins.contains(participant) {
+            Role::Admin
+        } else {
+            Role::Member
+        }
+    }
+}
+
+/// A change to a group's details, made for everybody in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroupChange {
+    Metadata {
+        name: String,
+        desc: String,
+    },
+    Role {
+        participant: ParticipantId,
+        role: Role,
+    },
+    InvitePolicy(InvitePolicy),
+}
+
+/// Why a change did not happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChangeFailure {
+    /// This client is no admin any more.
+    NotAnAdmin,
+    /// The participant the change names left the group.
+    NotAGroupMember,
+    /// The group would be left with no admin.
+    LastAdmin,
+    /// This client is no longer in the group.
+    Closed,
+    Other(String),
+}
+
+impl std::fmt::Display for ChangeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAnAdmin => "only an admin can do that",
+            Self::NotAGroupMember => "they are no longer in the group",
+            Self::LastAdmin => "the group needs another admin first",
+            Self::Closed => "you are no longer in the group",
+            Self::Other(reason) => reason,
+        })
+    }
 }
 
 /// Named values a conversation reports about itself for debugging. Each conversation kind picks
