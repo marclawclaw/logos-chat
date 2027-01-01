@@ -15,8 +15,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use account_log::{AccountAddrError, AccountRecord, Ed25519VerifyingKey};
-use libchat::{AuthResult, AuthService, ParticipantId, SignerKey};
+use account_log::{AccountAddrError, AccountRecord, Ed25519VerifyingKey, SignedAccountLog};
+use libchat::{AuthResult, AuthService, ParticipantId, SignerKey, SignerRef};
 use logos_account::{AccountAddr, AccountError, AccountProvider, AccountResolver, ChatRead};
 
 #[derive(Debug, thiserror::Error)]
@@ -131,6 +131,38 @@ impl<P: AccountProvider> AuthService for CachedAuth<P> {
         }
         Ok(signers)
     }
+
+    fn known_signers(&self, participant_id: &ParticipantId) -> Result<Vec<SignerKey>, Self::Error> {
+        let addr = AccountAddr::try_from(participant_id.as_bytes())?;
+        if let Some(signers) = self.get_cached(&addr, chat_signer_keys) {
+            return Ok(signers);
+        }
+        Ok(self
+            .refetch(&addr, |record| record.map(chat_signer_keys))?
+            .unwrap_or_default())
+    }
+
+    fn endorsement(&self, participant_id: &ParticipantId) -> Option<Vec<u8>> {
+        let addr = AccountAddr::try_from(participant_id.as_bytes()).ok()?;
+        let accounts = self.accounts.borrow();
+        let record = accounts.resolver.get(&addr)?;
+        Some(record.signed_log().to_bytes())
+    }
+
+    fn is_endorsed_in(
+        &self,
+        endorsement: &[u8],
+        participant_id: &ParticipantId,
+        signer: SignerRef,
+    ) -> bool {
+        let is_endorsed = || {
+            let addr = AccountAddr::try_from(participant_id.as_bytes()).ok()?;
+            let signer = Ed25519VerifyingKey::from_canonical_slice(signer.as_bytes()).ok()?;
+            let log = SignedAccountLog::from_bytes(endorsement).ok()?;
+            Some(log.verify(&addr).ok()?.chat_signers().contains(&signer))
+        };
+        is_endorsed().unwrap_or(false)
+    }
 }
 
 /// What `record` says of `signer`.
@@ -157,7 +189,7 @@ fn chat_signer_keys(record: &AccountRecord) -> Vec<SignerKey> {
 mod tests {
     use std::cell::Cell;
 
-    use account_log::{Ed25519SigningKey, SignedAccountLog};
+    use account_log::Ed25519SigningKey;
     use logos_account::test_support::TestAccountProvider;
     use logos_account::{Account, ChatWrite};
 
@@ -253,6 +285,26 @@ mod tests {
 
         assert!(matches!(before, Ok(AuthResult::Revoked)), "{before:?}");
         assert!(matches!(after, Ok(AuthResult::Revoked)), "{after:?}");
+    }
+
+    /// What one client shows, another that never heard of the account can check.
+    #[test]
+    fn an_endorsement_speaks_for_its_account_and_its_signers_only() {
+        let signer = Ed25519SigningKey::generate().verifying_key();
+        let (provider, id) = serving(&signer);
+        let auth = CachedAuth::new(&provider, Duration::from_secs(60));
+        assert_eq!(auth.endorsement(&id), None, "nothing is held yet");
+        let held = auth.known_signers(&id).unwrap();
+        let shown = auth.endorsement(&id).unwrap();
+
+        let nobody = Counting::default();
+        let other = CachedAuth::new(&nobody, Duration::from_secs(60));
+        assert!(other.is_endorsed_in(&shown, &id, &held[0]));
+        let stranger = SignerKey::from(Ed25519SigningKey::generate().verifying_key());
+        assert!(!other.is_endorsed_in(&shown, &id, &stranger));
+        let (_, someone_else) = serving(&signer);
+        assert!(!other.is_endorsed_in(&shown, &someone_else, &held[0]));
+        assert_eq!(nobody.fetches.get(), 0);
     }
 
     #[test]

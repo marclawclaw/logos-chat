@@ -7,3 +7,5 @@ a removal that lost is not sent again	remove-while-another-adds	removal-undone	c
 nobody removes a revoked device	revoke	revoked-one-stays-in	core/conversations/src/conversation/group_v3/removals.rs	s/== AuthStatus::Revoked/== AuthStatus::Invalid/
 people can write to a revoked device	revoke-in-a-direct-chat	read-by-unlisted	core/conversations/src/core.rs	s/== AuthStatus::Revoked/== AuthStatus::Unknown/
 nobody removes a member who left	leave-while-another-adds	leaver-stays-in	core/conversations/src/conversation/group_v3/leave.rs	s/^        if self\.leaves\.is_empty() {/        if true {/
+nobody adds a member's new device	replace-the-admins-device	revoked-one-stays-in	core/conversations/src/conversation/group_v3/devices.rs	s/if self\.devices\.unseated\.is_empty() {/if true {/
+a new device of somebody removed still gets in	remove-while-their-new-device-joins	removal-undone	core/conversations/src/conversation/group_v3/devices.rs	s/staying\.contains(&unseated\.participant)/true/

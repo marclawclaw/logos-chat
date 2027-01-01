@@ -1,7 +1,7 @@
 //! What each `StateOps` call does unless a state overrides it.
 use crate::conversation::{MessageId, mls_groups};
 use crate::service_context::TxContext;
-use crate::{ChatError, ExternalServices, SignerKey, SignerRef};
+use crate::{ChatError, ExternalServices, Signer, SignerKey, SignerRef};
 
 use super::super::{Frame, GroupV3ConvoData};
 use super::StateUpdate;
@@ -11,13 +11,34 @@ pub(super) fn add_signer<S: ExternalServices>(
     cx: &mut TxContext<'_, S>,
     signers: &[SignerKey],
 ) -> Result<StateUpdate<()>, ChatError> {
+    let invited = commit_add(data, cx, signers)?;
+    data.want_added(cx.services, &invited);
+    Ok(StateUpdate::stay(()))
+}
+
+/// Adds another installation of a member. The user asked for none of it, so nobody remembers it: if
+/// the commit is lost, the installation is missing still, unless its account is out by then.
+pub(in crate::conversation::group_v3) fn add_device<S: ExternalServices>(
+    data: &mut GroupV3ConvoData,
+    cx: &mut TxContext<'_, S>,
+    signer: SignerKey,
+) -> Result<StateUpdate<()>, ChatError> {
+    commit_add(data, cx, &[signer])?;
+    Ok(StateUpdate::stay(()))
+}
+
+/// Returns whom the commit adds.
+fn commit_add<S: ExternalServices>(
+    data: &mut GroupV3ConvoData,
+    cx: &mut TxContext<'_, S>,
+    signers: &[SignerKey],
+) -> Result<Vec<Signer>, ChatError> {
     let Some(invites) = data.stage_add(cx, signers)? else {
-        return Ok(StateUpdate::stay(()));
+        return Ok(Vec::new());
     };
     let invited = mls_groups::pending_signers(&data.mls_group)?;
     data.defer_pending_commit(cx.services, invites)?;
-    data.want_added(cx.services, &invited);
-    Ok(StateUpdate::stay(()))
+    Ok(invited)
 }
 
 pub(super) fn remove_signer<S: ExternalServices>(

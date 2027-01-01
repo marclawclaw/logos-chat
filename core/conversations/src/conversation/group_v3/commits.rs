@@ -90,6 +90,11 @@ impl GroupV3ConvoData {
                     .pending_commit()
                     .map(|commit| removals::invited_signers(commit, &readded))
                     .unwrap_or_default();
+                let joining = self
+                    .mls_group
+                    .pending_commit()
+                    .map(|commit| removals::joining_participants(&self.mls_group, commit))
+                    .unwrap_or_default();
                 let removed = self
                     .mls_group
                     .pending_commit()
@@ -99,7 +104,7 @@ impl GroupV3ConvoData {
                     .merge_pending_commit(&cx.mls())
                     .map_err(ChatError::generic)?;
                 self.note_readds(readded);
-                self.forgive_invited(&invited);
+                self.forgive_invited(&invited, &joining);
                 self.additions.forget(&removed.iter().collect::<Vec<_>>());
                 payloads
             }
@@ -109,12 +114,13 @@ impl GroupV3ConvoData {
                 }
                 let readded = readd::readded_signers(&self.mls_group, &commit);
                 let invited = removals::invited_signers(&commit, &readded);
+                let joining = removals::joining_participants(&self.mls_group, &commit);
                 let removed = additions::removed_signers(&self.mls_group, &commit);
                 self.mls_group
                     .merge_staged_commit(&cx.mls(), commit)
                     .map_err(ChatError::generic)?;
                 self.note_readds(readded);
-                self.forgive_invited(&invited);
+                self.forgive_invited(&invited, &joining);
                 self.additions.forget(&removed.iter().collect::<Vec<_>>());
                 vec![]
             }

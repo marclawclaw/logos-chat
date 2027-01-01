@@ -1,8 +1,11 @@
 pub(crate) mod conversation_list;
 
 use crate::causal_history::{DeliveryAck, MissingMessage};
+#[cfg(feature = "test-support")]
+use crate::conversation::mls_extensions::ROLES_PROPOSAL_TYPE;
 use crate::conversation::mls_extensions::{ConvoMetaInfo, Roles};
 use crate::conversation::mls_groups::mint_convo_id;
+use crate::conversation::mls_utils::has_key_package;
 use crate::conversation::{
     ConversationIdRef, ConvoStatus, DirectV1Convo, DirectV2Convo, GroupV1Convo, GroupV2Convo,
     GroupV3Convo, HasStatus, Identified, MessageId, PayloadTag,
@@ -183,7 +186,16 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
     #[cfg(feature = "test-support")]
     pub fn register_keypackage_without_roles(&mut self) -> Result<(), ChatError> {
         self.pq_inbox
-            .register_without_roles(&mut self.services, &self.store)
+            .register_listing(&mut self.services, &self.store, vec![])
+    }
+
+    /// [`Self::register_keypackage`] as a client makes it that knows roles, and doesn't let any
+    /// member add an installation.
+    #[cfg(feature = "test-support")]
+    pub fn register_keypackage_without_devices(&mut self) -> Result<(), ChatError> {
+        let roles = openmls::prelude::ProposalType::Custom(ROLES_PROPOSAL_TYPE);
+        self.pq_inbox
+            .register_listing(&mut self.services, &self.store, vec![roles])
     }
 
     pub fn create_direct_convo(
@@ -200,7 +212,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         if participant == self.services.mls_identity.participant_id() {
             return Err(ChatError::CannotMessageSelf);
         }
-        let signers = self.get_signers_for_participants(&[participant])?;
+        let signers = self.founding_signers(&[participant])?;
 
         let convo_id = mint_convo_id(&self.services.crypto);
 
@@ -222,7 +234,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         if participant == self.services.mls_identity.participant_id() {
             return Err(ChatError::CannotMessageSelf);
         }
-        let signers = self.get_signers_for_participants(&[participant])?;
+        let signers = self.founding_signers(&[participant])?;
 
         let convo_id = mint_convo_id(&self.services.crypto);
 
@@ -248,7 +260,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         &mut self,
         participants: &[ParticipantId],
     ) -> Result<ConversationId, ChatError> {
-        let signers = self.get_signers_for_participants(participants)?;
+        let signers = self.founding_signers(participants)?;
         let convo_id = mint_convo_id(&self.services.crypto);
 
         let namespace = Namespace::new(GroupV1Convo::TYPE_NAME);
@@ -272,7 +284,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         // desynchronized state: MlsGroup persistence, conversation persistence, and
         // invite delivery all happen separately.
 
-        let signers = self.get_signers_for_participants(participants)?;
+        let signers = self.founding_signers(participants)?;
         let convo = GroupV2Convo::new(&mut self.services, name, desc, &signers)?;
         let convo_id = convo.id().to_string();
         // GroupV2 keeps nothing in the store, so its record gets a transaction of its own.
@@ -318,7 +330,7 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
         participants: &[ParticipantId],
         info: &ConvoMetaInfo,
     ) -> Result<ConversationId, ChatError> {
-        let signers = self.get_signers_for_participants(participants)?;
+        let signers = self.founding_signers(participants)?;
         let convo_id = mint_convo_id(&self.services.crypto);
 
         let namespace = Namespace::new(GroupV3Convo::TYPE_NAME);
@@ -1043,20 +1055,58 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             .ok_or_else(|| ChatError::NoConvo(convo_id.into()))
     }
 
+    /// Whom an invite to `participants` goes to: each one's installations. One that nobody can
+    /// invite, such as a lost computer whose key package expired, does not keep the others out.
     fn get_signers_for_participants(
         &self,
         participants: &[ParticipantId],
     ) -> Result<Vec<SignerKey>, ChatError> {
-        let signers = participants
-            .iter()
-            .map(|eid| self.services.auth.signers_for_participant(eid))
-            .collect::<Result<Vec<Vec<SignerKey>>, _>>()
-            .map_err(|e| ChatError::ParticipantResolution(e.to_string()))?
-            .into_iter()
-            .flatten()
-            .collect();
+        let mut invited = Vec::new();
+        for participant in participants {
+            let signers = self
+                .services
+                .auth
+                .signers_for_participant(participant)
+                .map_err(|e| ChatError::ParticipantResolution(e.to_string()))?;
+            let can_join = |s: &&SignerKey| has_key_package(&self.services, s);
+            let able: Vec<_> = match signers.len() {
+                1 => Vec::new(),
+                _ => signers.iter().filter(can_join).cloned().collect(),
+            };
+            // With nobody left, the invite itself says what is wrong.
+            invited.extend(if able.is_empty() { signers } else { able });
+        }
+        Ok(invited)
+    }
 
+    /// Who is in a new conversation with `participants` from the start: they, and our own
+    /// account's other installations. Without ours the conversation starts too, and a group adds
+    /// them later.
+    fn founding_signers(
+        &self,
+        participants: &[ParticipantId],
+    ) -> Result<Vec<SignerKey>, ChatError> {
+        let mut signers = self.get_signers_for_participants(participants)?;
+        let services = &self.services;
+        match services
+            .auth
+            .signers_for_participant(&self.participant_id())
+        {
+            Ok(own) => signers.extend(own.into_iter().filter(|signer| {
+                signer != services.mls_identity.signer_key() && has_key_package(services, signer)
+            })),
+            Err(e) => warn!(error = %e, "can't tell our account's other installations"),
+        }
         Ok(signers)
+    }
+
+    /// Asks anew which installations our own account has. A group that lacks one adds it within
+    /// minutes of that. Call it from time to time: a new installation does not announce itself.
+    pub fn refresh_own_installations(&self) -> Result<Vec<SignerKey>, ChatError> {
+        self.services
+            .auth
+            .signers_for_participant(&self.participant_id())
+            .map_err(|e| ChatError::ParticipantResolution(e.to_string()))
     }
 }
 

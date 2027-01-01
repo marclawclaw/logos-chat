@@ -24,7 +24,7 @@ use crate::DeliveryService;
 use crate::RegistrationService;
 use crate::conversation::GroupV1Convo;
 use crate::conversation::GroupV2Convo;
-use crate::conversation::mls_extensions::{GROUP_METADATA_EXTENSION_TYPE, ROLES_PROPOSAL_TYPE};
+use crate::conversation::mls_extensions::{GROUP_METADATA_EXTENSION_TYPE, known_proposals};
 use crate::conversation::mls_groups::convo_id_for;
 use crate::conversation::{GroupConvo, GroupV3Convo};
 use crate::outcomes::ConversationClass;
@@ -181,21 +181,11 @@ impl InboxV2 {
         cx: &mut ServiceContext<S>,
         store: &S::CS,
     ) -> Result<(), ChatError> {
-        let proposals = vec![ProposalType::Custom(ROLES_PROPOSAL_TYPE)];
-        self.register_listing(cx, store, proposals)
+        self.register_listing(cx, store, known_proposals().into())
     }
 
-    /// [`Self::register`] for a client that knows no roles.
-    #[cfg(feature = "test-support")]
-    pub fn register_without_roles<S: ExternalServices>(
-        &self,
-        cx: &mut ServiceContext<S>,
-        store: &S::CS,
-    ) -> Result<(), ChatError> {
-        self.register_listing(cx, store, vec![])
-    }
-
-    fn register_listing<S: ExternalServices>(
+    /// [`Self::register`] for a client whose leaves list `proposals`.
+    pub fn register_listing<S: ExternalServices>(
         &self,
         cx: &mut ServiceContext<S>,
         store: &S::CS,

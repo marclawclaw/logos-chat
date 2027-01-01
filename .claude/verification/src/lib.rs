@@ -21,6 +21,8 @@ pub enum Step {
     Remove(Who, Who),
     Leave(Who),
     Revoke(Who),
+    /// The account this device belongs to starts to use it. See [`Scenario::new_device`].
+    Endorse(Who),
     /// Asks to be taken back in.
     Repair(Who),
     /// Receives everything that waits.
@@ -40,6 +42,7 @@ impl fmt::Display for Step {
             Step::Remove(by, w) => write!(f, "{} removes {}.", n(by), n(w)),
             Step::Leave(w) => write!(f, "{} leaves.", n(w)),
             Step::Revoke(w) => write!(f, "{}'s account revokes this device.", n(w)),
+            Step::Endorse(w) => write!(f, "{}'s account starts to use that device.", n(w)),
             Step::Repair(w) => write!(f, "{}'s app asks the group to take them back in.", n(w)),
             Step::Hear(w) => write!(f, "{} receives what was sent so far.", n(w)),
             Step::Lose(w) => write!(f, "What was sent to {} so far gets lost.", n(w)),
@@ -62,6 +65,8 @@ pub struct Scenario {
     pub meddling: bool,
     /// Members can fetch what they missed from the network's store.
     pub store: bool,
+    /// The first is another device of the second's account, which doesn't know it yet.
+    pub new_device: Option<(Who, Who)>,
     /// Each list keeps its order. Every way to interleave the lists is tried.
     pub lists: Vec<Vec<Step>>,
 }
@@ -108,6 +113,10 @@ fn run(scenario: &Scenario, order: &[Step]) -> Run {
             Step::Leave(w) => world.leave(w),
             Step::Revoke(w) => {
                 world.revoke(w);
+                true
+            }
+            Step::Endorse(w) => {
+                world.endorse(w);
                 true
             }
             Step::Hear(w) => {

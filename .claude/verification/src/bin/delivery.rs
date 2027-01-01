@@ -25,7 +25,9 @@ fn judge(run: &Run) -> Vec<Broken> {
         };
         let (by, text) = (NAMES[sent.by], &sent.text);
         let others = || (0..NAMES.len()).filter(|&w| w != sent.by);
-        if world.said_delivered(sent) && others().all(|w| shows(w) == 0) {
+        // That the author's other device has it says nothing of anybody else.
+        let mut peers = others().filter(|&w| world.account(w) != world.account(sent.by));
+        if world.said_delivered(sent) && peers.all(|w| shows(w) == 0) {
             broken.push((
                 "delivered-to-nobody",
                 format!("{by}'s app says \"Delivered\" of \"{text}\", but nobody sees it."),
@@ -131,6 +133,7 @@ fn main() {
         members,
         meddling: false,
         store: true,
+        new_device: None,
         lists,
     };
     let scenarios = [
@@ -144,8 +147,22 @@ fn main() {
                 vec![Lose(PAX)],
             ],
         ),
+        // Mira is another device of Saro's, who made the group.
+        Scenario {
+            new_device: Some((MIRA, SARO)),
+            ..group(
+                "new-device",
+                3,
+                vec![
+                    vec![Endorse(MIRA), Wait(SARO), Write(SARO), Wait(SARO)],
+                    vec![Write(RAYA), Hear(RAYA), Wait(RAYA)],
+                    vec![Hear(MIRA), Write(MIRA)],
+                ],
+            )
+        },
         Scenario {
             store: false,
+            new_device: None,
             ..group(
                 "lossy-network-without-a-store",
                 3,
@@ -195,6 +212,7 @@ fn main() {
             members: 2,
             meddling: false,
             store: true,
+            new_device: None,
             lists: vec![
                 vec![Write(SARO), Write(SARO)],
                 vec![Write(RAYA), Hear(RAYA)],
@@ -207,6 +225,7 @@ fn main() {
             members: 2,
             meddling: false,
             store: true,
+            new_device: None,
             lists: vec![vec![Write(SARO), Write(SARO)], vec![Lose(RAYA)]],
         },
     ];

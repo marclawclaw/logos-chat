@@ -20,6 +20,7 @@ mod forked;
 mod idle;
 
 use closed::ClosedState;
+pub(super) use defaults::add_device;
 use forked::ForkedState;
 use idle::IdleState;
 use serde::{Deserialize, Serialize};

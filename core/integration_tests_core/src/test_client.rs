@@ -326,6 +326,11 @@ impl<const N: usize> TestHarness<N> {
         &self.auth
     }
 
+    /// The registry of key packages every client shares.
+    pub fn registry(&self) -> &EphemeralRegistry {
+        &self.rs
+    }
+
     /// Lets a client keep running when it rejects an inbound payload, the way
     /// a production client does with `Event::InboundError`, and records what
     /// it rejected. Without this a rejection fails the test where it happens.

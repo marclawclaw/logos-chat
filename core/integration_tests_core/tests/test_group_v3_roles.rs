@@ -541,24 +541,29 @@ fn an_admin_who_was_removed_comes_back_as_a_member() {
 }
 
 /// The fourth client holds a key listed under Saro's account. Only an admin may seat it: it is one.
+/// Saro is the admin, and the fourth client claims to be his other installation. His account says
+/// nothing of it. What happens once it does is in `test_devices.rs`.
 #[test]
-fn only_an_admin_seats_an_admins_installation() {
+fn nobody_seats_an_admins_installation_without_the_accounts_word() {
     let names = ["saro", "raya", "pax", "saro"].map(String::from);
     let mut h = TestHarness::<4>::with_names(names, |_, _| {});
+    let (saro, claimant) = (h.saro().account(), h.mira().signer_key());
+    h.auth().forget(&claimant);
     let members = [h.raya().account(), h.pax().account()];
     let convo = h.saro().create_group_convo_v3(&members, "", "").unwrap();
     h.process_until(|h| h.client(RAYA).convo_count() == 1 && h.client(PAX).convo_count() == 1);
     h.tolerate_inbound_errors();
-    let saro = [h.saro().account()];
 
-    let refused = h.raya().group_add_participants(&convo, &saro);
+    let claimants = std::slice::from_ref(&claimant);
+    let refused = h.raya().group_add_signers(&convo, claimants);
     assert!(matches!(refused, Err(ChatError::NotAnAdmin)));
     h.pax().group_ignore_roles(&convo).unwrap();
-    h.pax().group_add_participants(&convo, &saro).unwrap();
+    h.pax().group_add_signers(&convo, claimants).unwrap();
     settle(&mut h);
     assert_eq!(h.client(RAYA).group_signers(&convo).unwrap().len(), 3);
 
-    h.saro().group_add_participants(&convo, &saro).unwrap();
+    h.auth().endorse(saro.clone(), claimant);
+    h.saro().group_add_participants(&convo, &[saro]).unwrap();
     settle(&mut h);
     assert_eq!(h.client(RAYA).group_signers(&convo).unwrap().len(), 4);
 }

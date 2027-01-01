@@ -91,6 +91,7 @@ Every order of the steps in these scenarios, in groups of two or three (GroupV3)
 | `write-while-somebody-joins` | |
 | `two-add-the-same-person`, `two-add-different-people` | Two changes at once |
 | `invitation-lost` | |
+| `new-device` | The author's account starts to use another device |
 | `direct`, `direct-on-a-lossy-network` | |
 
 After its steps, everyone is online until all is calm. Who is told that the chat needs repair asks for it, twice if need be. Then everyone writes once more, and that must arrive. Which of two changes at once wins is chance, so those orders run several times. `check.sh self-test` makes the mistakes in `faults.tsv` in a copy of the code and expects each to be caught.

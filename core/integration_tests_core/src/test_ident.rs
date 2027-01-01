@@ -77,6 +77,13 @@ impl AcceptAllAuth {
             .push(signer);
     }
 
+    /// Takes `signer` off every account, as if it had yet to be [endorsed](Self::endorse).
+    pub fn forget(&self, signer: &SignerKey) {
+        for signers in self.signers.lock().unwrap().values_mut() {
+            signers.retain(|known| known != signer);
+        }
+    }
+
     /// Withdraws `signer`, as its account would for a stolen device.
     pub fn revoke(&self, signer: SignerKey) {
         self.revoked.lock().unwrap().push(signer);
@@ -107,5 +114,20 @@ impl libchat::AuthService for AcceptAllAuth {
             .get(ident)
             .cloned()
             .ok_or_else(|| format!("no signers registered for {ident}"))
+            .map(|mut signers| {
+                let revoked = self.revoked.lock().unwrap();
+                signers.retain(|signer| !revoked.contains(signer));
+                signers
+            })
+    }
+
+    /// The signers' keys one after the other. Whoever tests with this trusts it.
+    fn endorsement(&self, ident: &ParticipantId) -> Option<Vec<u8>> {
+        let signers = self.signers_for_participant(ident).ok()?;
+        Some(signers.iter().flat_map(|s| s.as_bytes().to_vec()).collect())
+    }
+
+    fn is_endorsed_in(&self, shown: &[u8], _ident: &ParticipantId, signer: SignerRef) -> bool {
+        shown.chunks(32).any(|key| key == signer.as_bytes())
     }
 }

@@ -6,18 +6,18 @@
 //!
 //! Which commit wins is unchanged, so members without this still finalize the same one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use openmls::group::StagedCommit;
+use openmls::group::{MlsGroup, StagedCommit};
 
 use crate::conversation::mls_groups;
 use crate::identity::AuthStatus;
 use crate::service_context::ServiceContext;
-use crate::{ExternalServices, IdentityProvider as _, Signer, SignerKey, SignerRef};
+use crate::{ExternalServices, IdentityProvider as _, ParticipantId, Signer, SignerKey, SignerRef};
 
-use super::roles::Standing;
-use super::{DeferredCommit, GroupV3ConvoData, SyncStatus, readd};
+use super::roles::{Standing, participant_of};
+use super::{DeferredCommit, GroupV3ConvoData, SyncStatus, devices, readd};
 
 /// How often we ask whether an account revoked a member.
 const REVOCATION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -30,30 +30,59 @@ const REVOCATION_TURN: Duration = Duration::from_secs(60);
 /// re-added to may still have the member.
 const APPLIED_REMOVAL_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long a revoked signer keeps its seat for the sake of its account's next one, which would
+/// have to be invited again once the account has no seat left. Nothing is sent meanwhile.
+const REPLACEMENT_WAIT: Duration = Duration::from_secs(10 * 60);
+
 /// Removals the user asked for, each with the time since when the member is out.
 #[derive(Default)]
-pub(super) struct WantedRemovals(HashMap<SignerKey, Option<Duration>>);
+pub(super) struct WantedRemovals {
+    signers: HashMap<SignerKey, Option<Duration>>,
+    /// Accounts to be out with all their installations, those that somebody adds meanwhile
+    /// included.
+    participants: HashMap<ParticipantId, Option<Duration>>,
+}
 
-/// [`WantedRemovals`] as stored with the group: each signer's key, and the time since the Unix
-/// epoch.
+/// [`WantedRemovals`] as stored with the group: each signer's key or participant, and the time
+/// since the Unix epoch.
 pub(super) type StoredRemovals = Vec<(Vec<u8>, Option<Duration>)>;
 
 impl WantedRemovals {
-    pub(super) fn stored(&self) -> StoredRemovals {
-        self.0
-            .iter()
+    pub(super) fn stored_signers(&self) -> StoredRemovals {
+        let signers = self.signers.iter();
+        signers
             .map(|(signer, out_since)| (signer.as_bytes().to_vec(), *out_since))
             .collect()
     }
 
-    pub(super) fn restore(stored: StoredRemovals) -> Self {
-        let signer = |key: Vec<u8>| SignerKey::from(key.as_slice());
-        Self(
-            stored
-                .into_iter()
-                .map(|(key, out)| (signer(key), out))
+    pub(super) fn stored_participants(&self) -> StoredRemovals {
+        let participants = self.participants.iter();
+        participants
+            .map(|(participant, out_since)| (participant.as_bytes().to_vec(), *out_since))
+            .collect()
+    }
+
+    pub(super) fn restore(signers: StoredRemovals, participants: StoredRemovals) -> Self {
+        let signers = signers.into_iter();
+        let participants = participants.into_iter();
+        Self {
+            signers: signers
+                .map(|(key, out)| (SignerKey::from(key.as_slice()), out))
                 .collect(),
-        )
+            participants: participants
+                .map(|(id, out)| (ParticipantId::from(id.as_slice()), out))
+                .collect(),
+        }
+    }
+
+    /// Whether `participant` is to be out for good.
+    pub(super) fn covers(&self, participant: &ParticipantId) -> bool {
+        self.participants.contains_key(participant)
+    }
+
+    fn clear(&mut self) {
+        self.signers.clear();
+        self.participants.clear();
     }
 }
 
@@ -66,11 +95,23 @@ pub(super) fn invited_signers(commit: &StagedCommit, readded: &[Vec<u8>]) -> Vec
         .collect()
 }
 
+/// The participants who get their first seat with `commit`.
+pub(super) fn joining_participants(group: &MlsGroup, commit: &StagedCommit) -> Vec<ParticipantId> {
+    let seated = Standing::of(group).seated;
+    commit
+        .add_proposals()
+        .map(|add| participant_of(add.add_proposal().key_package().leaf_node().credential()))
+        .filter(|participant| !seated.contains(participant))
+        .collect()
+}
+
 /// When to look for revoked signers, and since when there is one.
 #[derive(Default)]
 pub(super) struct Revocations {
     next_check: Duration,
     revoked: Vec<SignerKey>,
+    /// The revoked ones whose account has an installation without a seat.
+    replaced: Vec<SignerKey>,
     since: Duration,
 }
 
@@ -78,14 +119,37 @@ impl GroupV3ConvoData {
     /// Call after a removal of `signers` was queued.
     pub(super) fn want_removed(&mut self, signers: &[SignerRef]) {
         for &signer in signers {
-            self.wanted_removals.0.insert(signer.clone(), None);
+            self.wanted_removals.signers.insert(signer.clone(), None);
+        }
+        // Whoever asked for every seat of an account wants the account out. A revoked seat says
+        // nothing of the kind.
+        let is_wanted = |m: &Signer| {
+            signers.contains(&&m.signer) && !self.revocations.revoked.contains(&m.signer)
+        };
+        let Ok(members) = mls_groups::signers(&self.mls_group) else {
+            return;
+        };
+        let (wanted, kept): (Vec<_>, Vec<_>) = members.into_iter().partition(is_wanted);
+        for Signer { participant_id, .. } in wanted {
+            if !kept.iter().any(|m| m.participant_id == participant_id) {
+                let participants = &mut self.wanted_removals.participants;
+                participants.insert(participant_id, None);
+            }
         }
     }
 
-    /// Call after merging the commit that invited `signers`: they are welcome again.
-    pub(super) fn forgive_invited(&mut self, signers: &[SignerKey]) {
+    /// Call after merging the commit that invited `signers` and gave `participants` a seat again:
+    /// they are welcome.
+    pub(super) fn forgive_invited(
+        &mut self,
+        signers: &[SignerKey],
+        participants: &[ParticipantId],
+    ) {
         for signer in signers {
-            self.wanted_removals.0.remove(signer);
+            self.wanted_removals.signers.remove(signer);
+        }
+        for participant in participants {
+            self.wanted_removals.participants.remove(participant);
         }
     }
 
@@ -106,23 +170,37 @@ impl GroupV3ConvoData {
         };
         // Everybody would refuse a removal by somebody who is no admin, or no longer one.
         if self.require_admin().is_err() {
-            self.wanted_removals.0.clear();
+            self.wanted_removals.clear();
             return Vec::new();
         }
         let now = cx.clock.now();
 
         let mut due = self.due_revocations(cx, &members, now);
-        self.wanted_removals.0.retain(|signer, out_since| {
+        self.wanted_removals
+            .participants
+            .retain(|participant, out_since| {
+                let mut seats = members
+                    .iter()
+                    .filter(|m| m.participant_id == *participant)
+                    .map(|m| m.signer.clone())
+                    .peekable();
+                if seats.peek().is_some() {
+                    *out_since = None;
+                    due.extend(seats);
+                    return true;
+                }
+                now < *out_since.get_or_insert(now) + APPLIED_REMOVAL_KEPT
+            });
+        self.wanted_removals.signers.retain(|signer, out_since| {
             if members.iter().any(|m| m.signer == *signer) {
                 *out_since = None;
-                if !due.contains(signer) {
-                    due.push(signer.clone());
-                }
+                due.push(signer.clone());
                 return true;
             }
             now < *out_since.get_or_insert(now) + APPLIED_REMOVAL_KEPT
         });
-        due.retain(|signer| !self.removal_awaits_finality(signer));
+        let mut seen = HashSet::new();
+        due.retain(|signer| seen.insert(signer.clone()) && !self.removal_awaits_finality(signer));
         due
     }
 
@@ -147,6 +225,14 @@ impl GroupV3ConvoData {
             if check.revoked.is_empty() {
                 check.since = now;
             }
+            let is_replaced = |m: &&Signer| {
+                revoked.contains(&m.signer)
+                    && devices::known_signers(cx, &m.participant_id)
+                        .iter()
+                        .any(|signer| !members.iter().any(|m| m.signer == *signer))
+            };
+            let replaced = members.iter().filter(is_replaced);
+            check.replaced = replaced.map(|m| m.signer.clone()).collect();
             check.revoked = revoked;
         }
 
@@ -165,11 +251,18 @@ impl GroupV3ConvoData {
         if now < check.since + REVOCATION_TURN * turn as u32 {
             return Vec::new();
         }
-        check
-            .revoked
+        // The last seat of an account stays until the installation that replaces it has one.
+        let awaits_next = |seat: &Signer| {
+            check.replaced.contains(&seat.signer)
+                && now < check.since + REPLACEMENT_WAIT
+                && !members.iter().any(|m| {
+                    m.participant_id == seat.participant_id && !check.revoked.contains(&m.signer)
+                })
+        };
+        members
             .iter()
-            .filter(|signer| members.iter().any(|m| m.signer == **signer))
-            .cloned()
+            .filter(|m| check.revoked.contains(&m.signer) && !awaits_next(m))
+            .map(|m| m.signer.clone())
             .collect()
     }
 

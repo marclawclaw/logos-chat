@@ -21,6 +21,7 @@ It does if it changes one of these.
 | `group_v3/state/defaults.rs`, `group_v3.rs`: `stage_add`, `new_from_welcome`, `held_group_to_replace` | Add, remove, join |
 | `group_v3/commits.rs`, `finality.rs`, `debug_data.rs`: `reported` | Which of several changes wins, and when. The losers are dropped |
 | `group_v3/removals.rs`; `core.rs`: `refuse_revoked_members` | Removing again after a lost removal, and dealing with revoked devices |
+| `group_v3/devices.rs`; `core.rs`: `founding_signers` | Adding another device of a member's |
 | `group_v3/leave.rs`, `roles.rs` | Leaving, and who may invite and remove |
 | `group_v3/handlers.rs`, `group_v1.rs`: `handle_payload` | Decrypting, and who the author is |
 | `group_v3/sds_fs.rs`, `sds_channel.rs` | Encrypting headers |
@@ -39,7 +40,7 @@ Covered: `core/conversations/src/inbox_v2`
 ## Run it
 
 ```sh
-.claude/skills/verify-chat-privacy/check.sh                            # about 25 seconds on 4 cores
+.claude/skills/verify-chat-privacy/check.sh                            # about 2 minutes on 4 cores
 .claude/skills/verify-chat-privacy/check.sh remove-while-another-adds  # one scenario
 .claude/skills/verify-chat-privacy/check.sh self-test                  # about a minute, after changing the check
 ```
@@ -99,6 +100,7 @@ Every order of the steps in these scenarios, in groups of three (GroupV3) that a
 | `add` | One joins and must not read what was written before |
 | `remove-while-another-adds`, `removed-one-answers-with-a-change`, `leave-while-another-adds` | Two changes at once |
 | `revoke`, `revoke-in-a-direct-chat` | A device is revoked. Nobody can write to it, and a group removes it |
+| `new-device`, `remove-while-their-new-device-joins`, `replace-the-admins-device` | A member's account starts to use another device, which the others add |
 | `meddling-network`, `direct` | The network garbles and repeats every payload |
 
 After its steps, everyone is online until all is calm, and writes again. Which of two changes at once wins is chance, so those orders run several times. `check.sh self-test` makes the mistakes in `faults.tsv` in a copy of the code and expects each to be caught.

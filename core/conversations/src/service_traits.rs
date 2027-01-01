@@ -104,4 +104,29 @@ pub trait AuthService: Debug {
 
     fn signers_for_participant(&self, ident: &ParticipantId)
     -> Result<Vec<SignerKey>, Self::Error>;
+
+    /// [`Self::signers_for_participant`], as last heard. Asked every minute for everybody in a
+    /// group, so a service that has to fetch the answer should hold on to it for a while.
+    fn known_signers(&self, ident: &ParticipantId) -> Result<Vec<SignerKey>, Self::Error> {
+        self.signers_for_participant(ident)
+    }
+
+    /// What `ident` itself published that names its signers, for somebody who can't ask us. `None`
+    /// if there is nothing we could show.
+    fn endorsement(&self, _ident: &ParticipantId) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Whether `endorsement` is `ident`'s own word that `signer` acts for it.
+    ///
+    /// Everybody has to come to the same answer, at any time and without asking anyone, or a group
+    /// splits over it. So it says nothing of a later revocation.
+    fn is_endorsed_in(
+        &self,
+        _endorsement: &[u8],
+        _ident: &ParticipantId,
+        _signer: SignerRef,
+    ) -> bool {
+        false
+    }
 }

@@ -86,6 +86,16 @@ pub(super) fn fetch_key_packages<'a, S: ExternalServices>(
         .collect()
 }
 
+/// Whether `signer` can be added to a group now.
+pub(crate) fn has_key_package<S: ExternalServices>(
+    service_ctx: &ServiceContext<S>,
+    signer: &SignerKey,
+) -> bool {
+    fetch_key_packages(service_ctx, std::iter::once(signer))
+        .inspect_err(|e| tracing::warn!(%signer, error = %e, "an installation nobody can invite"))
+        .is_ok()
+}
+
 /// Ensure that the Keypackage meets all the requirements.
 fn validate_keypackage<S: ExternalServices>(
     service_ctx: &ServiceContext<S>,

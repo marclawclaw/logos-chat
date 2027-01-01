@@ -12,6 +12,7 @@ mod changes;
 mod commits;
 mod debug_data;
 mod debug_events;
+mod devices;
 mod external;
 mod finality;
 mod handlers;
@@ -77,6 +78,7 @@ use self::additions::WantedAdditions;
 use self::beacons::Beacons;
 use self::commits::DeferredCommit;
 use self::debug_data::DebugState;
+use self::devices::Devices;
 use self::invitations::Invitations;
 use self::leave::{HeardLeave, Leaving};
 use self::past_epochs::PastEpochs;
@@ -366,6 +368,7 @@ struct GroupV3ConvoData {
     /// Additions we asked for.
     additions: WantedAdditions,
     revocations: Revocations,
+    devices: Devices,
 }
 
 impl GroupV3ConvoData {
@@ -429,8 +432,16 @@ impl GroupV3ConvoData {
             return Ok(None);
         }
 
+        let (details, proof) = match self.authorize_add(&key_packages) {
+            Ok(details) => (details, None),
+            Err(e) => match self.prove_device(&cx.services.auth, &key_packages) {
+                Some(proof) => (None, Some(proof)),
+                None => return Err(e),
+            },
+        };
         let changes = Changes {
-            details: self.authorize_add(&key_packages)?,
+            details,
+            proof,
             added: key_packages.clone(),
             ..Changes::default()
         };
@@ -492,6 +503,7 @@ impl GroupV3ConvoData {
             wanted_removals: WantedRemovals::default(),
             additions: WantedAdditions::default(),
             revocations: Revocations::default(),
+            devices: Devices::default(),
         })
     }
 }
@@ -698,6 +710,18 @@ impl GroupV3ConvoData {
             .extend(invitations.into_iter().map(Outgoing::Plain));
     }
 
+    /// Our account's other installations in the group.
+    fn siblings(&self) -> Vec<String> {
+        let own = self.mls_group.own_leaf_node().map(|leaf| leaf.credential());
+        let own_index = self.mls_group.own_leaf_index();
+        let siblings = self
+            .mls_group
+            .members()
+            .filter(|m| m.index != own_index && Some(&m.credential) == own)
+            .map(|m| SignerKey::from(m.signature_key.as_slice()).to_string());
+        siblings.collect()
+    }
+
     /// Each current signer's key, ours included.
     fn signer_keys(&self) -> Vec<SignerKey> {
         self.mls_group
@@ -887,7 +911,10 @@ where
         let message = EncryptedSdsMessage::decode(payload)?;
         self.transaction(cx, |convo, cx| {
             let data = &mut convo.data;
-            let output = data.channel.receive(cx.services, message, delivery_info)?;
+            let siblings = data.siblings();
+            let output = data
+                .channel
+                .receive(cx.services, message, delivery_info, &siblings)?;
             let observations = data.handle_sds_output(cx, output);
             let mut outcome = ConvoOutcome {
                 observations,
@@ -962,6 +989,16 @@ where
                         warn!(convo = %data.convo_id, error = %e, "addition not sent, trying again");
                         data.additions.failed(cx.services.clock.now());
                     }
+                }
+            }
+            if let Some(device) = data.due_device(cx.services) {
+                info!(convo = %data.convo_id, signer = %device, "adding a member's other installation");
+                let sent = convo
+                    .state
+                    .dispatch::<S, _>(data, |_, data| state::add_device(data, cx, device.clone()));
+                if let Err(e) = sent {
+                    warn!(convo = %data.convo_id, error = %e, "installation not added, trying again");
+                    data.devices.failed(&device, cx.services.clock.now());
                 }
             }
 
