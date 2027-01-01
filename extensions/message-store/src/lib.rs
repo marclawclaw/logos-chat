@@ -129,6 +129,30 @@ impl<'c> MessageStore<'c> {
         Ok(marked > 0)
     }
 
+    /// The messages of a conversation that have the id, oldest first. A message and its copy can
+    /// share one, and nothing keeps two senders from using the same.
+    pub fn find(&self, convo_id: &str, message_id: &str) -> Result<Vec<StoredMessage>> {
+        self.conn
+            .prepare(
+                "SELECT seq, chat_id, convo_id, direction, sender_account, sender_installation,
+                        message_id, timestamp_ms, content, delivered
+                 FROM message_store_messages
+                 WHERE convo_id = ?1 AND message_id = ?2
+                 ORDER BY seq",
+            )?
+            .query_map([convo_id, message_id], stored_message)?
+            .collect()
+    }
+
+    /// Gives a message other content. `false` when no message has that `seq`.
+    pub fn set_content(&self, seq: i64, content: &[u8]) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE message_store_messages SET content = ?2 WHERE seq = ?1",
+            params![seq, content],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// How many messages a chat holds.
     pub fn count(&self, chat_id: &str) -> Result<usize> {
         self.conn.query_row(
@@ -258,6 +282,28 @@ mod tests {
         let page = store.messages("saro-raya", None, 10).unwrap();
         let delivered: Vec<bool> = page.iter().map(|stored| stored.delivered).collect();
         assert_eq!(delivered, [true, false]);
+    }
+
+    #[test]
+    fn a_message_found_by_its_id_gets_other_content() {
+        let conn = migrated();
+        let store = MessageStore::new(&conn);
+        let typo = Message {
+            message_id: Some("msg-1".into()),
+            ..message("saro-raya", "hi sarro")
+        };
+        let seq = store.record(&typo).unwrap();
+        store.record(&message("saro-raya", "how are you")).unwrap();
+
+        let found = store.find("convo-1", "msg-1").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].seq, &found[0].message), (seq, &typo));
+        assert!(store.find("convo-2", "msg-1").unwrap().is_empty());
+
+        assert!(store.set_content(seq, b"hi saro").unwrap());
+        assert!(!store.set_content(seq + 9, b"hi saro").unwrap());
+        let page = store.messages("saro-raya", None, 10).unwrap();
+        assert_eq!(contents(&page), ["hi saro", "how are you"]);
     }
 
     #[test]

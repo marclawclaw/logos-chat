@@ -13,6 +13,7 @@ application's own tables, and a transaction the application opens covers what th
   page before it.
 - Content is stored as the bytes it is given, whatever its type.
 - A sent message can be marked delivered, by its conversation and message id.
+- A message can be found by its conversation and message id, and be given other content.
 
 ```rust
 use message_store::rusqlite::Connection;
