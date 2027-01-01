@@ -4,8 +4,8 @@
 //!
 //! This is an *application* concern, deliberately kept out of the client: the
 //! client moves opaque bytes, an application encodes with [`encode_text`] /
-//! [`encode_reply`] before `send_message` and reads with [`decode`] on
-//! `MessageReceived`.
+//! [`encode_reply`] / [`encode_content`] before `send_message` and reads with
+//! [`decode`] on `MessageReceived`.
 //!
 //! ```ignore
 //! let bytes = message_types::encode_text("LET's GO!")?;
@@ -14,8 +14,8 @@
 //!
 //! Interim format; the standard track ([246/CONTENT-TYPES]) is expected to
 //! replace it. The public surface ([`Message`], [`MessageContent`],
-//! [`ContentId`], [`encode_text`], [`encode_reply`], [`decode`]) is the facade
-//! meant to survive that swap.
+//! [`ContentId`], [`encode_text`], [`encode_reply`], [`encode_content`],
+//! [`decode`]) is the facade meant to survive that swap.
 //!
 //! Wire: `[0xC7, 0x7E, version, CBOR envelope]`.
 //!
@@ -98,10 +98,12 @@ pub struct Message {
 #[non_exhaustive]
 pub enum MessageContent {
     Text(String),
-    /// A content type this build does not know; `fallback` is the sender's
-    /// one-line description, if any.
+    /// A content type this crate does not know; `content` is the body as the
+    /// sender encoded it, for an application that does, and `fallback` the
+    /// sender's one-line description, if any.
     Unsupported {
         content_type: String,
+        content: Vec<u8>,
         fallback: Option<String>,
     },
     /// A newer envelope format — the remedy is a newer build, not a type handler.
@@ -124,6 +126,7 @@ impl fmt::Display for MessageContent {
             MessageContent::Unsupported {
                 content_type,
                 fallback,
+                ..
             } => match fallback {
                 Some(line) => f.write_str(line),
                 None => write!(f, "[unsupported content: {content_type}]"),
@@ -149,6 +152,22 @@ pub fn encode_text(body: &str) -> Result<Vec<u8>, Error> {
 /// nothing here knows which ids a conversation has seen.
 pub fn encode_reply(in_reply_to: &ContentId, body: &str) -> Result<Vec<u8>, Error> {
     encode(&Envelope::text(body, Some(in_reply_to.clone())))
+}
+
+/// Encode a body of any content type. `fallback` is the line a receiver that
+/// does not know `content_type` shows in its place.
+pub fn encode_content(
+    content_type: &str,
+    content: &[u8],
+    in_reply_to: Option<&ContentId>,
+    fallback: Option<&str>,
+) -> Result<Vec<u8>, Error> {
+    encode(&Envelope {
+        content_type: content_type.to_owned(),
+        content: content.to_vec(),
+        in_reply_to: in_reply_to.cloned(),
+        fallback: fallback.map(str::to_owned),
+    })
 }
 
 /// Decode a message body. Infallible: every input yields something renderable,
@@ -198,6 +217,7 @@ pub fn decode(bytes: &[u8]) -> Message {
         TEXT => MessageContent::Text(String::from_utf8_lossy(&content).into_owned()),
         _ => MessageContent::Unsupported {
             content_type,
+            content,
             fallback,
         },
     };
@@ -308,10 +328,30 @@ mod tests {
             msg.content,
             MessageContent::Unsupported {
                 content_type: "acme.example/poll".into(),
+                content: b"<poll>".to_vec(),
                 fallback: Some("sent a poll".into()),
             }
         );
         assert_eq!(msg.content.to_string(), "sent a poll");
+    }
+
+    #[test]
+    fn any_content_type_round_trips() {
+        let target = ContentId::new("a1b2c3");
+        let body = [0x00, 0xFF, 0xC7, 0x7E];
+        let bytes =
+            encode_content("image/webp", &body, Some(&target), Some("sent an image")).unwrap();
+        assert_eq!(
+            decode(&bytes),
+            Message {
+                content: MessageContent::Unsupported {
+                    content_type: "image/webp".into(),
+                    content: body.to_vec(),
+                    fallback: Some("sent an image".into()),
+                },
+                in_reply_to: Some(target),
+            }
+        );
     }
 
     #[test]
@@ -366,6 +406,7 @@ mod tests {
             MessageContent::Text("hi".into()),
             MessageContent::Unsupported {
                 content_type: "acme.example/poll".into(),
+                content: Vec::new(),
                 fallback: None,
             },
             MessageContent::UnsupportedFormat { version: 9 },
