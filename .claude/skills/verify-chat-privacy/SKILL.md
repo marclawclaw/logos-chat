@@ -29,7 +29,7 @@ It does if it changes one of these.
 | `core.rs`: `group_signers`; `identity.rs`: `require_valid`; `mls_utils.rs`: `validate_keypackage` | The member list, and who may be on it |
 | `inbox_v2.rs` | Invitations |
 
-Sync commit: `98231c4e0babf0b6b4e9f57bf49da5b77b1e8c1d`
+Sync commit: `74a4acfd3d078a8937f4cd5300f52239e18cddbb`
 
 Covered: `core/conversations/src/conversation`
 Covered: `core/conversations/src/core.rs`
@@ -77,13 +77,13 @@ The check always runs the code as it is, so its result holds for the change. Wha
 
 ## Known findings
 
-None. Two were fixed at the sync commit, in `group_v3/removals.rs` and in `core.rs`: `refuse_revoked_members`. A removal could be dropped for another change made in the same two minutes, and a revoked device read on while missing from the member list.
+None. Two were fixed in 98231c4, in `group_v3/removals.rs` and in `core.rs`: `refuse_revoked_members`. A removal could be dropped for another change made in the same two minutes, and a revoked device read on while missing from the member list.
 
 What is left of them, and isn't checked:
 
 - Somebody with a modified app may keep a removal from ever winning, by answering each one with a change that has a lower fingerprint. To stop that, removals must win over other changes. Every member has to follow the same rule, so it would change the protocol.
 - A removal that lost is sent again only by the member who asked for it, so it waits while their app is closed.
-- Where roles are in force, only an admin can remove a revoked device. Until one is online nobody can write, and if the only admin's device is the revoked one, nobody ever can: the others need a new group.
+- Where roles are in force, only an admin can remove a revoked device. Until one is online nobody can write. If the revoked device is the only admin's only one, nobody can until that account starts another, which the others then let in. Without one they need a new group.
 - `group_signers` also leaves out members that the account service calls `Invalid`, or can't decide about. People can still write to those.
 
 ### If a finding has to stay for a while
