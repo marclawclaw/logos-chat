@@ -1,0 +1,21 @@
+# Runs the real chat core in every order of events, for the skills verify-chat-privacy and
+# verify-chat-delivery. Its own workspace, so that the product's build and lock file stay as they are.
+[workspace]
+
+[package]
+name = "chat-orders"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+components = { path = "../../extensions/components" }
+crypto = { path = "../../core/crypto" }
+libchat = { path = "../../core/conversations", features = ["test-support"] }
+
+# The cryptography is most of the work.
+[profile.dev]
+opt-level = 2
+debug = false
+# As in a release: openmls panics on a garbled message in a debug build.
+debug-assertions = false
