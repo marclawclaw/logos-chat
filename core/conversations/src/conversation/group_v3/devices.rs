@@ -22,10 +22,16 @@ use crate::service_traits::AuthService as _;
 use crate::{ExternalServices, IdentityProvider as _, ParticipantId, Signer, SignerKey};
 
 /// How often we look for installations without a seat.
+#[cfg(not(feature = "test-fast-commits"))]
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(feature = "test-fast-commits")]
+const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long each member leaves an addition to the one before it. Long enough to receive the commit.
+#[cfg(not(feature = "test-fast-commits"))]
 const TURN: Duration = Duration::from_secs(60);
+#[cfg(feature = "test-fast-commits")]
+const TURN: Duration = Duration::from_secs(3);
 
 /// Nobody waits for more turns than this. Members who are away would hold up a large group, and of
 /// several commits made at once the group keeps one anyway.
