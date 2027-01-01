@@ -1,3 +1,7 @@
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
 use chat_proto::logoschat::envelope::EnvelopeV1;
 use integration_tests_core::TestHarness;
 use libchat::{ChatError, PayloadOutcome};
@@ -46,8 +50,9 @@ fn happypath_roundtrip() {
 }
 
 #[test]
-fn replayed_invite_is_rejected() {
-    // Delivery can hand the same invite over twice, e.g. on a store catch-up.
+fn replayed_invite_is_ignored() {
+    // Delivery can hand the same invite over twice, e.g. on a store catch-up, and the inviter
+    // sends it again until it hears from us.
     const MSG: &[u8] = b"still here";
 
     let mut harness = TestHarness::<2>::new(|_, _| {});
@@ -65,10 +70,11 @@ fn replayed_invite_is_rejected() {
         .expect("raya joins");
     assert!(matches!(joined, PayloadOutcome::Inbox(_)), "{joined:?}");
 
-    harness
+    let copy = harness
         .raya()
         .handle_payload(&invite, Some(&info))
-        .expect_err("the copy is rejected");
+        .expect("the copy is ignored");
+    assert!(matches!(copy, PayloadOutcome::Empty), "{copy:?}");
 
     harness
         .saro()
@@ -78,9 +84,9 @@ fn replayed_invite_is_rejected() {
 }
 
 /// Raya restarts, and her store catch-up hands her the invite again. Her new core holds the
-/// conversation it loaded from the store, and the copy is rejected without touching what she stores.
+/// conversation it loaded from the store, and the copy is ignored without touching what she stores.
 #[test]
-fn an_invite_replayed_after_a_restart_is_rejected() {
+fn an_invite_replayed_after_a_restart_is_ignored() {
     const RAYA: usize = 1;
     const MSG: &[u8] = b"before the restart";
 
@@ -105,10 +111,11 @@ fn an_invite_replayed_after_a_restart_is_rejected() {
     harness.restart(RAYA);
 
     let stored = harness.raya().stored("GroupV1", &convo_id);
-    harness
+    let copy = harness
         .raya()
         .handle_payload(&invite, Some(&info))
-        .expect_err("the copy is rejected");
+        .expect("the copy is ignored");
+    assert!(matches!(copy, PayloadOutcome::Empty), "{copy:?}");
     assert_eq!(harness.raya().stored("GroupV1", &convo_id), stored);
 }
 
@@ -327,4 +334,85 @@ fn members_cannot_be_added_to_a_received_direct_convo() {
         .group_add_participants(&convo_id, &[pax_account])
         .expect_err("a direct convo takes no new members");
     assert!(matches!(err, ChatError::UnsupportedFunction(..)), "{err:?}");
+}
+
+/// Saro's invitation, commit and message are all lost. Saro sends them again until Raya answers, and
+/// Raya sees the message once.
+#[test]
+fn a_lost_message_is_sent_again_until_the_peer_answers() {
+    const MSG: &[u8] = b"lost at first";
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let raya_account = harness.raya().account();
+    let convo_id = harness
+        .saro()
+        .create_direct_convo_v1(raya_account)
+        .expect("saro create convo");
+    harness
+        .saro()
+        .send_content(&convo_id, MSG)
+        .expect("saro send");
+    harness.raya().drop_pending_payloads();
+
+    harness.process_until(|h| h.raya().check(&convo_id, MSG));
+    harness
+        .raya()
+        .send_content(&convo_id, b"got it")
+        .expect("raya send");
+    harness.process_until(|h| h.saro().check(&convo_id, b"got it"));
+
+    // Long enough for two more copies.
+    let sent = Rc::new(Cell::new(0));
+    let count = sent.clone();
+    harness.saro().ds().reject_publishes(move |_| {
+        count.set(count.get() + 1);
+        false
+    });
+    for _ in 0..800 {
+        harness.process(Duration::from_secs(1));
+    }
+    assert_eq!(sent.get(), 0, "nothing is left to send again");
+    let seen = harness.raya().received_messages().len();
+    assert_eq!(seen, 1);
+}
+
+/// Saro restarts before the copy is due, and still sends it.
+#[test]
+fn a_lost_message_is_sent_again_after_a_restart() {
+    const SARO: usize = 0;
+    const MSG: &[u8] = b"lost at first";
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let raya_account = harness.raya().account();
+    let convo_id = harness
+        .saro()
+        .create_direct_convo_v1(raya_account)
+        .expect("saro create convo");
+    harness.process_until(|h| h.raya().convo_count() == 1);
+    harness
+        .saro()
+        .send_content(&convo_id, MSG)
+        .expect("saro send");
+    harness.raya().drop_pending_payloads();
+
+    harness.restart(SARO);
+    harness.process_until(|h| h.raya().check(&convo_id, MSG));
+}
+
+/// The first text after a restart is the same as the first one ever. It is another message, with
+/// another id.
+#[test]
+fn the_same_text_after_a_restart_is_another_message() {
+    const SARO: usize = 0;
+    let mut harness = TestHarness::<2>::new(|_, _| {});
+    let raya_account = harness.raya().account();
+    let convo_id = harness
+        .saro()
+        .create_direct_convo_v1(raya_account)
+        .expect("saro create convo");
+    let before = harness.saro().send_content(&convo_id, b"hi").unwrap();
+    harness.process_until(|h| h.raya().check(&convo_id, b"hi"));
+
+    harness.restart(SARO);
+    let after = harness.saro().send_content(&convo_id, b"hi").unwrap();
+    assert_ne!(before, after);
+    harness.process_until(|h| h.raya().received_messages().len() == 2);
 }

@@ -93,6 +93,11 @@ fn info_extension(info: &ConvoMetaInfo) -> Extension {
 // messages, handed over after newer live ones.
 const OUT_OF_ORDER_TOLERANCE: u32 = 32;
 
+/// Epochs whose messages still open after the commit that ended them. A member who has yet to hear of
+/// the commit writes in the epoch before it, and may have missed a few. OpenMLS keeps none unless
+/// told to. Each one kept is an epoch that a stolen device gives away.
+pub const MAX_PAST_EPOCHS: usize = 5;
+
 pub fn group_create_config(info: &ConvoMetaInfo) -> MlsGroupCreateConfig {
     let extensions =
         Extensions::from_vec(vec![info_extension(info)]).expect("compile time validated");
@@ -100,6 +105,7 @@ pub fn group_create_config(info: &ConvoMetaInfo) -> MlsGroupCreateConfig {
     MlsGroupCreateConfig::builder()
         .ciphersuite(crate::inbox_v2::CIPHER_SUITE)
         .capabilities(capabilities_with_group_metadata())
+        .max_past_epochs(MAX_PAST_EPOCHS)
         .sender_ratchet_configuration(sender_ratchet_config())
         .use_ratchet_tree_extension(true) // Embed the ratchet tree in the Welcome so joiners can build the group
         .with_group_context_extensions(extensions)
@@ -108,6 +114,7 @@ pub fn group_create_config(info: &ConvoMetaInfo) -> MlsGroupCreateConfig {
 
 pub fn group_join_config() -> MlsGroupJoinConfig {
     MlsGroupJoinConfig::builder()
+        .max_past_epochs(MAX_PAST_EPOCHS)
         .sender_ratchet_configuration(sender_ratchet_config())
         .use_ratchet_tree_extension(true)
         .build()

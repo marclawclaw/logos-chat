@@ -16,7 +16,9 @@ mod finality;
 mod handlers;
 #[cfg(any(test, feature = "test-support"))]
 pub mod inspect;
+mod invitations;
 mod leave;
+mod past_epochs;
 mod payloads;
 mod readd;
 mod roles;
@@ -72,7 +74,9 @@ use super::mls_utils::{fetch_key_packages, member_diff, unique};
 use self::beacons::Beacons;
 use self::commits::DeferredCommit;
 use self::debug_data::DebugState;
+use self::invitations::Invitations;
 use self::leave::{HeardLeave, Leaving};
+use self::past_epochs::PastEpochs;
 use self::payloads::EncryptedSdsMessage;
 use self::roles::Changes;
 use self::sds_channel::{MAX_GROUP_ID_LEN, SDS_TICK_INTERVAL, SdsChannel};
@@ -327,6 +331,9 @@ struct GroupV3ConvoData {
     reported_status: ConvoStatus,
     later_epoch_msgs: Vec<(super::MessageId, ProtocolMessage)>,
     debug_data: DebugState,
+    past_epochs: PastEpochs,
+    invitations: Invitations,
+    self_repair: readd::SelfRepair,
     /// Changes to the group's details asked for here and not yet made, oldest first.
     changes: Vec<GroupChange>,
     /// Who made a commit we refused, and the epoch they left the group at, oldest first.
@@ -452,6 +459,9 @@ impl GroupV3ConvoData {
             reported_status: ConvoStatus::Paused,
             later_epoch_msgs: Vec::with_capacity(MAX_LATER_EPOCH_MSGS),
             debug_data: DebugState::default(),
+            past_epochs: PastEpochs::default(),
+            invitations: Invitations::default(),
+            self_repair: readd::SelfRepair::default(),
             changes: Vec::new(),
             refused: VecDeque::new(),
             leaving: None,
@@ -591,7 +601,46 @@ impl GroupV3ConvoData {
 
     /// Our own `SyncStatus`.
     fn sync_status(&self) -> SyncStatus {
-        self.sync.local_status(&self.signer_keys())
+        let roster = self.signer_keys();
+        let status = self.sync.local_status(&roster);
+        // Packet headers show a split, but members see different headers. So the beacons say who
+        // moves if they can, as they also say whom to ask and who answers.
+        match (self.beacons.we_move(&self.followed()), status) {
+            (Some(true), _) => SyncStatus::Forked,
+            (Some(false), SyncStatus::Forked) => SyncStatus::Synced,
+            _ => status,
+        }
+    }
+
+    /// Whether to ask the other branch of a split group to take us back in. Also while it is unclear
+    /// who moves, or both sides could think that the other does. A member that outranks us refuses.
+    fn should_ask(&self) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let followed = self.followed();
+        match self.beacons.we_move(&followed) {
+            Some(we_move) => we_move,
+            None => self.beacons.seal_target().is_ok() && self.sync.diverged(&followed),
+        }
+    }
+
+    /// The signers whose branch can be the group's: not those who went their own way with a commit
+    /// that we refused.
+    fn followed(&self) -> Vec<SignerKey> {
+        let mut signers = self.signer_keys();
+        signers.retain(|signer| !self.refused.iter().any(|(key, _)| key == signer.as_bytes()));
+        signers
+    }
+
+    /// Queues what peers may have missed: invitations, and our beacon while the group is split.
+    fn send_again(&mut self, now: Duration) {
+        if self.sync.diverged(&self.signer_keys()) {
+            self.beacons.send_again(now);
+        }
+        let invitations = self.invitations.due(&self.mls_group, now);
+        self.outbox
+            .extend(invitations.into_iter().map(Outgoing::Plain));
     }
 
     /// Each current signer's key, ours included.
@@ -624,8 +673,15 @@ impl GroupV3ConvoData {
             Some(external::Inbound::Beacon(beacon)) => {
                 let crypto = &cx.services.crypto;
                 let keys = self.mls_group.members().map(|m| m.signature_key);
-                self.beacons
+                let heard = self
+                    .beacons
                     .receive_frame(crypto, &self.convo_id, keys, beacon, frame);
+                // A joiner sends its beacon as it joins.
+                if let Some(external::Branch { epoch, epoch_id }) = heard {
+                    for signer in self.beacons.signers_of(epoch, &epoch_id) {
+                        self.invitations.reached(&signer, epoch, &epoch_id);
+                    }
+                }
                 Ok(self.default_outcome())
             }
             Some(external::Inbound::Sealed(msg)) => self.receive_sealed(cx, msg),
@@ -795,7 +851,7 @@ where
         cx.services
             .wakeup_service
             .wakeup_in(SDS_TICK_INTERVAL, self.data.convo_id.clone());
-        self.transaction(cx, |convo, cx| {
+        let outcome = self.transaction(cx, |convo, cx| {
             let data = &mut convo.data;
             let output = data.channel.tick(cx.services);
             let mut observations = data.handle_sds_output(cx, output);
@@ -815,6 +871,9 @@ where
                     }
                 }
             }
+            if !data.is_closed() {
+                data.send_again(cx.services.clock.now());
+            }
             observations.extend(convo.state.advance(data, cx));
 
             let mut outcome = ConvoOutcome {
@@ -823,7 +882,9 @@ where
             };
             data.report_status(&mut outcome);
             Ok(outcome)
-        })
+        })?;
+        self.data.repair_if_due(cx.services);
+        Ok(outcome)
     }
 
     fn handle_delivery_report(

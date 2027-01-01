@@ -5,6 +5,7 @@
 //! member who is no admin make it.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use openmls::group::{MlsGroup, StagedCommit};
 use openmls::key_packages::KeyPackage;
@@ -25,6 +26,34 @@ use crate::{ChatError, ConvoOutcome, ExternalServices, SignerKey};
 
 /// Re-adds remembered, so a later request can't remove the fresh leaf.
 const READDS_RETAINED: usize = 16;
+
+/// How long the group stays split before we ask on our own. An app that asks sooner goes first.
+const FIRST_ASK: Duration = Duration::from_secs(10 * 60);
+const LAST_ASK: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// When we next ask to be re-added without the app asking. Starts over after a restart.
+#[derive(Debug, Default)]
+pub(super) struct SelfRepair {
+    /// When we ask, and the wait before that. `None` while we aren't forked.
+    next: Option<(Duration, Duration)>,
+}
+
+impl SelfRepair {
+    /// Whether to ask at `now`.
+    fn due(&mut self, forked: bool, now: Duration) -> bool {
+        if !forked {
+            self.next = None;
+            return false;
+        }
+        let (at, wait) = *self.next.get_or_insert((now + FIRST_ASK, FIRST_ASK));
+        if now < at {
+            return false;
+        }
+        let wait = (wait * 2).min(LAST_ASK);
+        self.next = Some((now + wait, wait));
+        true
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Refusal {
@@ -146,6 +175,25 @@ fn next_attempt(last: u32, next_answerer: bool) -> u32 {
 }
 
 impl GroupV3ConvoData {
+    /// Asks to be re-added once we have been forked for a while, and again until we are back. Best
+    /// effort: a failure waits for the next time.
+    pub(super) fn repair_if_due<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
+        let now = cx.clock.now();
+        let forked = self.should_ask();
+        if !self.self_repair.due(forked, now) {
+            return;
+        }
+        // While an answer may still come, a second member asked would repair us too.
+        let asked = cx.readd_pending.get(&self.convo_id);
+        if asked.is_some_and(|target| now <= target.until) {
+            return;
+        }
+        let next_answerer = asked.is_some();
+        if let Err(e) = self.request_readd(cx, next_answerer) {
+            warn!(convo = %self.convo_id, error = %e, "could not ask to be re-added");
+        }
+    }
+
     /// Seal a re-add request, with the signed beacons we hold at the epoch it
     /// names, to the one branch our ranking picks, naming one of its vouchers
     /// to answer. Returns how many went out, at most one. Asking again names

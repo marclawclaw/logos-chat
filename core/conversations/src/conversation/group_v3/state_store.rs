@@ -18,7 +18,9 @@ use super::beacons::{Beacons, StoredBeacons};
 use super::commits::DeferredCommit;
 use super::debug_data::DebugState;
 use super::finality::{StoredTimeout, Timeout};
+use super::invitations::Invitations;
 use super::leave::{HeardLeave, Leaving};
+use super::past_epochs::PastEpochs;
 use super::sds_channel::SdsChannel;
 use super::state::Gv3States;
 use super::sync_state::{GroupSyncState, StoredSyncState};
@@ -38,6 +40,8 @@ struct StateOut<'a> {
     sync: StoredSyncState,
     later_epoch_msgs: Vec<(&'a MessageId, StoredMlsMessage)>,
     peer_epochs: Vec<(Vec<u8>, BTreeMap<u64, String>)>,
+    past_epochs: &'a PastEpochs,
+    invitations: &'a Invitations,
     changes: &'a [GroupChange],
     refused: &'a VecDeque<(Vec<u8>, u64)>,
     leaving: Option<&'a Leaving>,
@@ -56,6 +60,11 @@ struct StateIn {
     sync: StoredSyncState,
     later_epoch_msgs: Vec<(MessageId, StoredMlsMessage)>,
     peer_epochs: Vec<(Vec<u8>, BTreeMap<u64, String>)>,
+    // Missing in what an earlier version stored.
+    #[serde(default)]
+    past_epochs: PastEpochs,
+    #[serde(default)]
+    invitations: Invitations,
     // What a store written before these existed leaves empty.
     #[serde(default)]
     changes: Vec<GroupChange>,
@@ -91,6 +100,8 @@ pub(super) fn store(kv: ScopedKvStore<'_>, group: &GroupV3Convo) -> Result<(), C
             .map(|(message_id, message)| Ok((message_id, message.try_into()?)))
             .collect::<Result<_, ChatError>>()?,
         peer_epochs: data.debug_data.stored(),
+        past_epochs: &data.past_epochs,
+        invitations: &data.invitations,
         changes: &data.changes,
         refused: &data.refused,
         leaving: data.leaving.as_ref(),
@@ -157,6 +168,9 @@ pub(super) fn load<S: ExternalServices>(
         reported_status: ConvoStatus::Paused,
         later_epoch_msgs,
         debug_data: DebugState::restore(state.peer_epochs),
+        past_epochs: state.past_epochs,
+        invitations: state.invitations,
+        self_repair: Default::default(),
         changes: state.changes,
         refused: state.refused,
         leaving: state.leaving,

@@ -68,6 +68,7 @@ impl GroupV3ConvoData {
             .remove(fingerprint)
             .ok_or_else(|| ChatError::generic("cannot finalize commit that does not exist"))?;
         let starting_epoch = self.mls_group.epoch().as_u64();
+        self.past_epochs.keep(&self.mls_group);
 
         let payloads = match deferred {
             DeferredCommit::Pending(payloads) => {
@@ -114,8 +115,12 @@ impl GroupV3ConvoData {
             "commit merged"
         );
 
-        self.outbox
-            .extend(payloads.into_iter().map(Outgoing::Plain));
+        let state = (starting_epoch + 1, fingerprint.to_string());
+        for invitation in payloads {
+            self.invitations
+                .sent(invitation.clone(), state.clone(), cx.services.clock.now());
+            self.outbox.push(Outgoing::Plain(invitation));
+        }
 
         Ok(ConvoOutcome {
             observations: vec![Observation::SignersChanged],

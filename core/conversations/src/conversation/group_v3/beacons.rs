@@ -17,8 +17,8 @@ use tracing::{debug, warn};
 
 use super::external::{self, Admitted, Branch, EpochBeacon};
 use super::sealed::{EVIDENCE_BRANCHES, EVIDENCE_SIGNATURES, Vouch, Vouches};
-use crate::ExternalServices;
 use crate::service_context::ServiceContext;
+use crate::{ExternalServices, SignerKey};
 
 /// Digests of verified frames remembered, so a repeat skips verification.
 const VERIFIED_RETAINED: usize = 64;
@@ -41,6 +41,10 @@ const BRANCHES_PER_EPOCH: usize = 8;
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(60);
+
+/// The waits before a sent beacon goes out again, while the group is split.
+const FIRST_AGAIN: Duration = Duration::from_secs(60);
+const LAST_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 /// Why there is no branch to seal a re-add request to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +73,10 @@ pub struct Beacons {
     ahead: VecDeque<Vec<u8>>,
     /// Our own signed beacon, until it is sent.
     outgoing: Option<EpochBeacon>,
+    /// The same once it is sent, in case peers need it again.
+    sent: Option<EpochBeacon>,
+    /// How long to wait before sending it again.
+    again_in: Duration,
     retry_in: Duration,
     /// When `outgoing` is next due.
     due_at: Duration,
@@ -89,6 +97,8 @@ impl Beacons {
         self.epoch = Some(epoch);
         self.verified.clear();
         self.outgoing = None;
+        self.sent = None;
+        self.again_in = FIRST_AGAIN;
         self.key = None;
         self.retry_in = FIRST_RETRY;
         self.due_at = Duration::ZERO;
@@ -131,8 +141,44 @@ impl Beacons {
         self.outgoing.as_ref().filter(|_| now >= self.due_at)
     }
 
-    pub fn sent(&mut self) {
-        self.outgoing = None;
+    /// Our beacon went out at `now`.
+    pub fn sent(&mut self, now: Duration) {
+        self.sent = self.outgoing.take();
+        self.due_at = now + self.again_in;
+    }
+
+    /// Call while the group is split. Nothing resends a lost beacon, and both sides need each
+    /// other's to agree on who moves, so ours goes out again after longer and longer waits.
+    pub fn send_again(&mut self, now: Duration) {
+        if self.outgoing.is_none() && now >= self.due_at {
+            self.outgoing = self.sent.take();
+            self.again_in = (self.again_in * 2).min(LAST_AGAIN);
+        }
+    }
+
+    /// Whether we or the others have to move, once a member of `roster` is on another branch:
+    /// `Some(true)` if we do. `None` if our beacons can't tell, which is also so when it depends on
+    /// which members of our branch the others know. [`Self::seal_target`] may name somebody to ask
+    /// even then.
+    pub fn we_move(&self, roster: &[SignerKey]) -> Option<bool> {
+        let member = |signer: &[u8]| roster.iter().any(|key| key.as_bytes() == signer);
+        match self.seal_target() {
+            Ok((target, vouchers)) => {
+                let own = self.our_epoch_id(target.epoch)?;
+                let ours = Tally::of(self.heard(target.epoch)).count(own);
+                let theirs = vouchers.iter().filter(|v| member(v)).count();
+                let outranked = theirs > ours || (theirs == ours && target.epoch_id.as_str() < own);
+                outranked.then_some(true)
+            }
+            Err(NoTarget::Tied) => None,
+            Err(NoTarget::NoRival) => {
+                let heard_rival = self.states.iter().any(|(epoch, own)| {
+                    self.heard(*epoch)
+                        .any(|(id, _, signer)| id != own && member(signer))
+                });
+                heard_rival.then_some(false)
+            }
+        }
     }
 
     /// Sending failed at `now`: back off before the next try.
@@ -290,6 +336,17 @@ impl Beacons {
             epoch,
             epoch_id: beacon.beacon().epoch_id.clone(),
         })
+    }
+
+    /// Who signed a beacon for the state `id` at `epoch`.
+    pub(super) fn signers_of<'a>(
+        &'a self,
+        epoch: u64,
+        id: &'a str,
+    ) -> impl Iterator<Item = SignerKey> + 'a {
+        self.heard(epoch)
+            .filter(move |(heard, ..)| *heard == id)
+            .map(|(.., signer)| SignerKey::from(signer))
     }
 
     /// Every `(branch id, advertised key, signer)` we verified at `epoch`.

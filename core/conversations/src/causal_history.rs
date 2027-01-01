@@ -149,6 +149,21 @@ impl CausalHistoryStore {
         Self::default()
     }
 
+    /// The conversation's Lamport clock. The conversation stores it: started over, it would give the
+    /// same text the id it had before, and the peer would take it for a copy.
+    pub(crate) fn clock(&self, conversation_id: &str) -> i32 {
+        let inner = self.inner.borrow();
+        let state = inner.convos.get(conversation_id);
+        state.map_or(0, |state| state.lamport_clock)
+    }
+
+    /// Goes on from a stored [`Self::clock`].
+    pub(crate) fn resume_clock(&self, conversation_id: &str, clock: i32) {
+        let mut inner = self.inner.borrow_mut();
+        let state = inner.convos.entry(conversation_id.to_owned()).or_default();
+        state.lamport_clock = state.lamport_clock.max(clock);
+    }
+
     /// Build the reliability envelope for an outbound message: advance the
     /// Lamport clock, derive a deterministic ID, and attach the causal
     /// frontier.
@@ -161,7 +176,8 @@ impl CausalHistoryStore {
         let mut inner = self.inner.borrow_mut();
         let state = inner.convos.entry(conversation_id.to_owned()).or_default();
 
-        state.lamport_clock += 1;
+        // A peer may have set it to the highest value.
+        state.lamport_clock = state.lamport_clock.wrapping_add(1);
         let lamport = state.lamport_clock;
         let message_id = derive_message_id(conversation_id, &sender.to_string(), lamport, content);
         let frontier = Frontier::new(sender.clone(), message_id.clone());

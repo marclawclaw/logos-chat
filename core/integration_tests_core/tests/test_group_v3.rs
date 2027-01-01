@@ -1,4 +1,6 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::time::Duration;
 
 use integration_tests_core::TestHarness;
@@ -1061,4 +1063,80 @@ fn groupv3_removed_member_stops_reading_headers_lag_epochs_later() {
         })
         .collect();
     assert_eq!(readable, [true, true, true, true, false]);
+}
+
+/// Steps virtual time second by second.
+fn pass<const N: usize>(harness: &mut TestHarness<N>, seconds: u64) {
+    for _ in 0..seconds {
+        harness.process(Duration::from_secs(1));
+    }
+}
+
+/// Raya has merged the add of Pax, and Saro, who hasn't heard of it, writes in the epoch before it.
+#[test]
+fn groupv3_a_message_from_before_a_commit_opens_after_it() {
+    const MSG: &[u8] = b"written before Pax was in";
+    let authors = Rc::new(RefCell::new(Vec::new()));
+    let seen = authors.clone();
+    let mut harness = TestHarness::<4>::new(move |_, outcome| {
+        let PayloadOutcome::Convo(outcome) = outcome else {
+            return;
+        };
+        for observation in outcome.observations {
+            if let Observation::Content(content) = observation {
+                seen.borrow_mut().push(content.sender.signer().clone());
+            }
+        }
+    });
+    let convo_id = create_group_for_adds(&mut harness);
+
+    harness
+        .raya()
+        .ds()
+        .reject_publishes(|envelope| group_v3_wire::is_commit(&envelope.data));
+    let pax = harness.pax().account();
+    harness
+        .raya()
+        .group_add_participants(&convo_id, &[pax])
+        .expect("raya adds pax");
+    harness.process_until_label("Raya applies the add", |h| {
+        h.raya().group_signers(&convo_id).map_or(0, |s| s.len()) == 3
+    });
+    assert_eq!(harness.saro().group_signers(&convo_id).unwrap().len(), 2);
+
+    harness
+        .saro()
+        .send_content(&convo_id, MSG)
+        .expect("saro send");
+    harness.process_until(|h| h.raya().check(&convo_id, MSG));
+    assert_eq!(*authors.borrow(), [harness.saro().signer_key()]);
+}
+
+/// The first invitation to Pax is lost. The next copy lets Pax in, and then the copies end, though
+/// Pax writes nothing.
+#[test]
+fn groupv3_a_lost_invitation_is_sent_again_until_it_arrives() {
+    let mut harness = TestHarness::<4>::new(|_, _| {});
+    let convo_id = create_group_for_adds(&mut harness);
+
+    let invitations = Rc::new(Cell::new(0));
+    let (count, group) = (
+        invitations.clone(),
+        group_v3_wire::delivery_address(&convo_id),
+    );
+    harness.saro().ds().reject_publishes(move |envelope| {
+        let is_invitation = envelope.delivery_address != group;
+        count.set(count.get() + usize::from(is_invitation));
+        is_invitation && count.get() == 1
+    });
+    let pax = harness.pax().account();
+    harness
+        .saro()
+        .group_add_participants(&convo_id, &[pax])
+        .expect("saro adds pax");
+
+    harness.process_until_label("Pax joins", |h| h.pax().convo_count() == 1);
+    assert_eq!(invitations.get(), 2);
+    pass(&mut harness, 600);
+    assert_eq!(invitations.get(), 2);
 }
