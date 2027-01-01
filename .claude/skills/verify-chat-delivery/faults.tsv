@@ -1,0 +1,4 @@
+# Mistakes that self-test makes in a copy of the code: name, scenario, rule that must break, file, sed script.
+lost messages are not sent again	lossy-network-without-a-store	never-arrives	core/conversations/src/conversation/group_v3/sds_channel.rs	s/^                Event::Resend(record) => {/                Event::Resend(_) => {}\n                #[allow(unreachable_patterns)]\n&/
+messages from a later epoch are thrown away	write-while-somebody-joins	never-arrives	core/conversations/src/conversation/group_v3/handlers.rs	s/self\.later_epoch_msgs\.push((message_id, protocol_message))/drop((message_id, protocol_message))/
+a message is shown twice	lossy-network	shown-twice	core/conversations/src/conversation/group_v3/handlers.rs	s/observations: content\.into_iter()/&.flat_map(|c| [c.clone(), c])/
