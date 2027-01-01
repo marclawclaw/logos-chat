@@ -12,7 +12,9 @@ use crate::{ChatError, Content, ConvoOutcome, ExternalServices, MessageId, Obser
 
 use super::payloads::GroupV3FrameType;
 use super::sds_channel::{SdsOutput, TimestampedPayload};
-use super::{DeferredCommit, Frame, GroupV3ConvoData, MAX_LATER_EPOCH_MSGS, debug_events, trace};
+use super::{
+    DeferredCommit, Frame, GroupV3ConvoData, MAX_LATER_EPOCH_MSGS, debug_events, roles, trace,
+};
 
 impl GroupV3ConvoData {
     /// Queues the records SDS sends, reads the arrived packet's epoch data, then puts each released
@@ -54,6 +56,9 @@ impl GroupV3ConvoData {
         let (Ok(sender), Ok(epoch_data)) = (packet.sender(), packet.epoch_data()) else {
             return;
         };
+        if self.is_astray(&sender, &epoch_data) {
+            return;
+        }
         let is_signer = self
             .mls_group
             .members()
@@ -154,7 +159,7 @@ impl GroupV3ConvoData {
                 self.handle_mls_application_message(cx, sender, msg, message_id, epoch)
             }
             ProcessedMessageContent::StagedCommitMessage(commit) => {
-                self.handle_mls_commit(cx, *commit)
+                self.handle_mls_commit(cx, sender.as_ref(), *commit)
             }
             other => {
                 debug!(convo = %self.convo_id, ?other, "ignoring mls message");
@@ -175,6 +180,16 @@ impl GroupV3ConvoData {
         let bytes = app_msg.into_bytes();
 
         let content = match Frame::decode(&*bytes)?.payload {
+            Some(GroupV3FrameType::Leave(request)) => {
+                return match sender {
+                    Some(sender) => self.hear_leave(cx, &sender, request),
+                    None => Ok(self.default_outcome()),
+                };
+            }
+            // Who left the group reads no more of it.
+            Some(GroupV3FrameType::Content(_)) if self.leaving.is_some() => {
+                return Ok(self.default_outcome());
+            }
             Some(GroupV3FrameType::Content(content)) => content,
             other => {
                 debug!(convo = %self.convo_id, ?other, "ignoring non-content frame");
@@ -204,12 +219,29 @@ impl GroupV3ConvoData {
     pub(super) fn handle_mls_commit<S: ExternalServices>(
         &mut self,
         cx: &mut ServiceContext<S>,
+        author: Option<&Member>,
         commit: StagedCommit,
     ) -> Result<ConvoOutcome, ChatError> {
         let curr_epoch = self.mls_group.epoch().as_u64();
         let commit_epoch = commit.epoch();
         let fingerprint = EpochFingerprint::from_staged_commit(&commit)
             .unwrap_or_else(EpochFingerprint::removing_us);
+
+        let verdict = roles::judge(
+            &cx.crypto,
+            &cx.auth,
+            &self.convo_id,
+            &self.mls_group,
+            author,
+            &commit,
+        );
+        if let Err(refusal) = verdict {
+            warn!(convo = %self.convo_id, ?refusal, %fingerprint, "refused a commit its author had no right to make");
+            if let Some(author) = author {
+                self.refuse_author(author);
+            }
+            return Ok(self.default_outcome());
+        }
 
         // Save the commit and apply only after its been finalized.
         let deferred = DeferredCommit::Staged(commit);

@@ -5,17 +5,19 @@ use std::thread::{self, JoinHandle};
 use components::{ThreadedWakeupService, WakeupEvent};
 use crossbeam_channel::{Receiver, Sender, select};
 use libchat::{
-    AuthService, ConversationId, ConvoMetadata, ConvoOutcome, ConvoStatus, Core, DeliveryAck,
-    DeliveryInfo, DeliveryService, GroupV2Config, InboxOutcome, KvStore, MessageId, MissingMessage,
-    Observation, ParticipantId, PayloadOutcome, PublishReceipt, RegistrationService,
+    AuthService, ChatError, ConversationId, ConvoMetadata, ConvoOutcome, ConvoStatus, Core,
+    DeliveryAck, DeliveryInfo, DeliveryService, GroupV2Config, InboxOutcome, InvitePolicy, KvStore,
+    MessageId, MissingMessage, Observation, ParticipantId, PayloadOutcome, PublishReceipt,
+    RegistrationService, Role, SendReport, SendResult,
 };
 use logos_account::AccountAddr;
 use parking_lot::Mutex;
 
 use crate::errors::ClientError;
 use crate::event::Event;
+use crate::group::{GroupChange, GroupRoles};
 use crate::installation::Installation;
-use crate::members::{AuthenticatedSigner, Signer, account_id};
+use crate::members::{AuthenticatedSigner, Signer, account_id, account_of};
 
 type ClientCore<T, R, A, S> = Core<(Installation, A, T, R, ThreadedWakeupService, S)>;
 type AccountAddressRef<'a> = &'a str;
@@ -24,7 +26,7 @@ type AccountAddressRef<'a> = &'a str;
 /// description. Distinct from [`ConvoMetadata`], the type a conversation
 /// reports back — the two carry different concerns and evolve independently
 /// (the reported metadata may grow fields a caller cannot set).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupMetadata {
     pub name: String,
     pub desc: String,
@@ -99,6 +101,8 @@ where
     shutdown: Option<Sender<()>>,
     worker: Option<JoinHandle<()>>,
     address: String,
+    /// For what a call on the caller's thread learns. The worker holds the other end's clone.
+    event_tx: Sender<Event>,
 }
 
 // -- GenericChatClient
@@ -160,6 +164,7 @@ where
 
         let worker = thread::spawn({
             let core = Arc::clone(&core);
+            let event_tx = event_tx.clone();
             move || {
                 worker_loop(
                     core,
@@ -178,6 +183,7 @@ where
                 shutdown: Some(shutdown_tx),
                 worker: Some(worker),
                 address,
+                event_tx,
             },
             event_rx,
         )
@@ -305,6 +311,81 @@ where
             .lock()
             .group_remove_participants(convo_id, &accounts)
             .map_err(Into::into)
+    }
+
+    /// Change the group's shared name and description for everybody in it. Only an admin may.
+    ///
+    /// Like every change to a group it is queued, and takes effect when its commit lands, up to
+    /// two minutes later. If another member's commit wins, it is made again.
+    /// [`Event::GroupChangeMade`] or [`Event::GroupChangeFailed`] says how it ended, and
+    /// [`Self::pending_group_changes`] what is still on its way. A newer change to the same thing
+    /// replaces it, and is the only one reported.
+    pub fn set_group_metadata(
+        &mut self,
+        convo_id: &str,
+        metadata: GroupMetadata,
+    ) -> Result<(), ClientError> {
+        self.change_group(convo_id, GroupChange::Metadata(metadata))
+    }
+
+    /// Make an account an admin of the group, or an ordinary member again. Only an admin may, and
+    /// a group keeps at least one. See [`Self::set_group_metadata`] for when it takes effect.
+    pub fn set_member_role(
+        &mut self,
+        convo_id: &str,
+        account: AccountAddressRef,
+        role: Role,
+    ) -> Result<(), ClientError> {
+        let account = parse_account(account)?;
+        self.change_group(convo_id, GroupChange::Role { account, role })
+    }
+
+    /// Leave a group for good, with every installation of this account.
+    ///
+    /// The conversation is closed at once: it reads [`ConvoStatus::Closed`], nothing more is sent
+    /// or received, and [`Event::ConversationStatusChanged`] follows. Another member's client then
+    /// removes the account for the others to see, usually within minutes. Until one has, this
+    /// client stays subscribed to the group's address. Fails with
+    /// [`ChatError::LastAdmin`](libchat::ChatError) for the only admin of a group others stay in:
+    /// make somebody else one first, and wait for [`Event::GroupChangeMade`]. Only a GroupV3 group
+    /// can be left. A new invite to it reads as [`Event::ConversationRejoined`].
+    pub fn leave_group(&mut self, convo_id: &str) -> Result<(), ClientError> {
+        self.core.lock().group_leave(convo_id).map_err(Into::into)
+    }
+
+    /// Whether this account left the conversation, here or on another installation. `false` for a
+    /// closed conversation somebody removed it from.
+    pub fn has_left(&self, convo_id: &str) -> Result<bool, ClientError> {
+        self.core.lock().has_left(convo_id).map_err(Into::into)
+    }
+
+    /// Choose who may add people to the group. Only an admin may. See
+    /// [`Self::set_group_metadata`] for when it takes effect.
+    pub fn set_invite_policy(
+        &mut self,
+        convo_id: &str,
+        policy: InvitePolicy,
+    ) -> Result<(), ClientError> {
+        self.change_group(convo_id, GroupChange::InvitePolicy(policy))
+    }
+
+    fn change_group(&self, convo_id: &str, change: GroupChange) -> Result<(), ClientError> {
+        self.core
+            .lock()
+            .group_change(convo_id, change.into())
+            .map_err(Into::into)
+    }
+
+    /// Who the group's admins are, and who may invite. Fails for a conversation that has no roles:
+    /// a direct one, or a GroupV1 or GroupV2 group.
+    pub fn group_roles(&self, convo_id: &str) -> Result<GroupRoles, ClientError> {
+        self.core.lock().group_roles(convo_id)?.try_into()
+    }
+
+    /// Changes this client asked for that are neither made nor given up, oldest first.
+    pub fn pending_group_changes(&self, convo_id: &str) -> Result<Vec<GroupChange>, ClientError> {
+        let changes = self.core.lock().group_pending_changes(convo_id)?;
+        changes.into_iter().map(TryInto::try_into).collect()
     }
 
     /// How the conversation is doing: healthy, catching up, or in need of a re-add.
@@ -439,18 +520,46 @@ where
     /// and decoded from [`Event::MessageReceived`]. The client deliberately
     /// knows nothing about content types.
     ///
-    /// Returns the message's id, which later [`Event::MessageAcked`] events
-    /// carry — hold onto it to show which peers have the message, or to name
-    /// it as the target of a reply.
+    /// Returns the message's id, which later [`Event::MessageAcked`],
+    /// [`Event::MessageSent`] and [`Event::MessageFailed`] events carry — hold
+    /// onto it to show which peers have the message, or to name it as the
+    /// target of a reply. One of those events can come before this returns.
     pub fn send_message(
         &mut self,
         convo_id: &str,
         content: &[u8],
     ) -> Result<MessageId, ClientError> {
-        self.core
-            .lock()
-            .send_content(convo_id, content)
-            .map_err(Into::into)
+        self.reporting(|core| core.send_content(convo_id, content))
+    }
+
+    /// Sends a message this client already sent once more, typically on
+    /// [`Event::MessageFailed`]. The same bytes go out under the same id, so a
+    /// peer who has the message ignores the copy.
+    ///
+    /// Fails with [`ChatError::CannotResend`](libchat::ChatError) when that no
+    /// longer works: a peer acknowledged the message, the group's members or
+    /// details changed since, or it is no longer among the latest sent. The
+    /// content then needs a new message, which shows twice to whoever did get
+    /// the first. GroupV2 conversations don't support it.
+    pub fn resend_message(&mut self, convo_id: &str, message_id: &str) -> Result<(), ClientError> {
+        self.reporting(|core| core.resend_content(convo_id, message_id))
+    }
+
+    /// Runs `op`, then reports what the transport said at once of what it sent.
+    fn reporting<O>(
+        &self,
+        op: impl FnOnce(&mut ClientCore<T, R, A, S>) -> Result<O, ChatError>,
+    ) -> Result<O, ClientError> {
+        let (outcome, events) = {
+            let mut core = self.core.lock();
+            let outcome = op(&mut core);
+            (outcome, send_report_events(core.take_send_reports()))
+        };
+        for event in events {
+            // An application that dropped the receiver takes no events.
+            let _ = self.event_tx.send(event);
+        }
+        outcome.map_err(Into::into)
     }
 }
 
@@ -504,6 +613,7 @@ fn worker_loop<T, R, A, S: KvStore + 'static>(
                         }
                     };
                     events.extend(delivery_ack_events(core.take_acks()));
+                    events.extend(send_report_events(core.take_send_reports()));
                     events.extend(missing_events(core.take_missing_messages()));
                     events
                 };
@@ -519,11 +629,17 @@ fn worker_loop<T, R, A, S: KvStore + 'static>(
                     delivery_reports = crossbeam_channel::never();
                     continue;
                 };
-                if let Err(e) = core
-                    .lock()
-                    .handle_delivery_report(&receipt, delivery_info.as_ref())
-                {
-                    tracing::warn!("delivery report failed: {e:?}");
+                let events = {
+                    let mut core = core.lock();
+                    if let Err(e) = core.handle_delivery_report(&receipt, delivery_info.as_ref()) {
+                        tracing::warn!("delivery report failed: {e:?}");
+                    }
+                    send_report_events(core.take_send_reports())
+                };
+                for event in events {
+                    if event_tx.send(event).is_err() {
+                        return; // application dropped the receiver
+                    }
                 }
             }
             recv(wakeup_events) -> msg => {
@@ -541,6 +657,7 @@ fn worker_loop<T, R, A, S: KvStore + 'static>(
                         }
                     };
                     events.extend(delivery_ack_events(core.take_acks()));
+                    events.extend(send_report_events(core.take_send_reports()));
                     events.extend(missing_events(core.take_missing_messages()));
                     events
                 };
@@ -578,6 +695,29 @@ fn delivery_ack_events(acks: Vec<DeliveryAck>) -> Vec<Event> {
             convo_id: Arc::from(a.conversation_id),
             message_id: a.message_id,
             acked_by: a.acked_by,
+        })
+        .collect()
+}
+
+/// Map what became of each message handed to the transport onto [`Event::MessageSent`] and
+/// [`Event::MessageFailed`].
+fn send_report_events(reports: Vec<SendReport>) -> Vec<Event> {
+    reports
+        .into_iter()
+        .map(|report| {
+            let convo_id = Arc::from(report.convo_id);
+            let message_id = report.message_id;
+            match report.result {
+                SendResult::Sent => Event::MessageSent {
+                    convo_id,
+                    message_id,
+                },
+                SendResult::Failed(reason) => Event::MessageFailed {
+                    convo_id,
+                    message_id,
+                    reason,
+                },
+            }
         })
         .collect()
 }
@@ -637,7 +777,7 @@ fn convo_events(outcome: ConvoOutcome) -> Vec<Event> {
         .collect()
 }
 
-/// `None` for a message whose sender does not decode.
+/// `None` for what names an account that does not decode.
 fn observation_event(convo_id: &Arc<str>, observation: Observation) -> Option<Event> {
     match observation {
         Observation::Content(c) => decode_signer(c.sender).map(|sender| Event::MessageReceived {
@@ -667,6 +807,32 @@ fn observation_event(convo_id: &Arc<str>, observation: Observation) -> Option<Ev
             convo_id: Arc::clone(convo_id),
             status,
         }),
+        Observation::DetailsChanged => Some(Event::ConversationDetailsChanged {
+            convo_id: Arc::clone(convo_id),
+        }),
+        Observation::ChangeSettled { change, made } => {
+            let convo_id = Arc::clone(convo_id);
+            // Made from a caller's account, so it decodes.
+            let change = GroupChange::try_from(change).ok()?;
+            Some(match made {
+                Ok(()) => Event::GroupChangeMade { convo_id, change },
+                Err(reason) => Event::GroupChangeFailed {
+                    convo_id,
+                    change,
+                    reason,
+                },
+            })
+        }
+        Observation::InviteLost(signers) => {
+            let accounts: HashSet<_> = signers
+                .iter()
+                .filter_map(|signer| account_of(&signer.participant_id).ok())
+                .collect();
+            Some(Event::InviteLost {
+                convo_id: Arc::clone(convo_id),
+                accounts: accounts.into_iter().collect(),
+            })
+        }
         Observation::Rejoined => Some(Event::ConversationRejoined {
             convo_id: Arc::clone(convo_id),
         }),

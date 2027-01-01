@@ -4,6 +4,7 @@ use tracing::warn;
 
 use crate::errors::SendError;
 use crate::service_context::{ServiceContext, TxContext};
+use crate::tracked_delivery::Reported;
 use crate::{
     AddressedEnvelope, ChatError, DeliveryService as _, ExternalServices, IdentityProvider as _,
     MessageId,
@@ -18,7 +19,7 @@ use super::{Frame, GroupV3ConvoData, delivery_address_from_id, recovery_convo_id
 pub(super) enum Outgoing {
     /// A message SDS logged, with its id. It takes the id the delivery service returns as its
     /// retrieval hint.
-    Logged(String, EncryptedSdsMessage),
+    Logged(String, EncryptedSdsMessage, Reported),
     /// A frame nothing tracks once it is out, such as a sync or a welcome.
     Plain(AddressedEnvelope),
 }
@@ -33,7 +34,7 @@ impl GroupV3ConvoData {
         frame: Frame,
     ) -> Result<MessageId, SendError> {
         let is_post = matches!(frame.payload, Some(GroupV3FrameType::Content(_)));
-        let message_id = self.encrypt_and_send(cx, frame)?;
+        let message_id = self.encrypt_and_send(cx, frame, is_post)?;
 
         if is_post {
             trace::sent(self, &message_id);
@@ -45,6 +46,7 @@ impl GroupV3ConvoData {
         &mut self,
         cx: &mut TxContext<'_, S>,
         frame: Frame,
+        is_content: bool,
     ) -> Result<MessageId, SendError> {
         let mls_message = self.mls_group.create_message(
             &cx.mls(),
@@ -52,7 +54,7 @@ impl GroupV3ConvoData {
             frame.encode().as_slice(),
         )?;
 
-        self.send_mls_msg(cx.services, mls_message)
+        self.send_mls_msg(cx.services, mls_message, is_content)
             .map(|start_point| start_point.message_id)
     }
 
@@ -64,7 +66,7 @@ impl GroupV3ConvoData {
         cx: &mut TxContext<'_, S>,
         commit_msg: MlsMessageOut,
     ) -> Result<StartPoint, SendError> {
-        self.send_mls_msg(cx.services, commit_msg)
+        self.send_mls_msg(cx.services, commit_msg, false)
             .inspect_err(|_| self.discard_pending_commit(cx.kv))
     }
 
@@ -72,12 +74,14 @@ impl GroupV3ConvoData {
         &mut self,
         cx: &ServiceContext<S>,
         mls_msg: MlsMessageOut,
+        is_content: bool,
     ) -> Result<StartPoint, SendError> {
         let header =
             GroupV3Header::new(cx.mls_identity.signer_key(), &self.sync.local_epoch_data());
         let packet = GroupV3Packet::from_mls_message(header, mls_msg)?;
 
-        let (start, message) = self.channel.send(cx, packet)?;
+        let epoch = self.mls_group.epoch().as_u64();
+        let (start, message) = self.channel.send(cx, packet, epoch, is_content)?;
         self.outbox.push(message);
         Ok(start)
     }
@@ -102,8 +106,9 @@ impl GroupV3ConvoData {
     pub(super) fn publish_queued<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) {
         for frame in std::mem::take(&mut self.outbox) {
             let published = match frame {
-                Outgoing::Logged(message_id, message) => {
-                    self.channel.publish_record(cx, &message_id, message)
+                Outgoing::Logged(message_id, message, reported) => {
+                    self.channel
+                        .publish_record(cx, &message_id, message, reported)
                 }
                 Outgoing::Plain(env) => Self::publish_envelope(cx, env),
             };

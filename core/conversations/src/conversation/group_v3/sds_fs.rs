@@ -617,6 +617,7 @@ mod tests {
 
         use super::*;
         use crate::conversation::group_v3::external::tests::Member;
+        use crate::conversation::mls_extensions::ConvoMetaInfo;
         use crate::conversation::mls_groups::{group_create_config, group_join_config};
 
         fn parse(msg: MlsMessageOut) -> MlsMessageBodyIn {
@@ -637,7 +638,7 @@ mod tests {
             let mut group = MlsGroup::new(
                 &saro.p,
                 &saro,
-                &group_create_config("", ""),
+                &group_create_config(&ConvoMetaInfo::new("", "")),
                 saro.credential(),
             )
             .expect("group");
@@ -733,7 +734,7 @@ mod tests {
             let mut group = MlsGroup::new(
                 &saro.p,
                 &saro,
-                &group_create_config("", ""),
+                &group_create_config(&ConvoMetaInfo::new("", "")),
                 saro.credential(),
             )
             .expect("group");

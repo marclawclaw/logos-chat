@@ -7,7 +7,7 @@ pub use thiserror::Error;
 use crate::identity::AuthStatus;
 use crate::storage::StorageError;
 
-use crate::{ConversationId, Signer, SignerKey};
+use crate::{ConversationId, MessageId, Signer, SignerKey};
 
 #[derive(Error, Debug)]
 pub enum ChatError {
@@ -62,6 +62,17 @@ pub enum ChatError {
     // Also covers a pending invite: it holds no seat either.
     #[error("no one named is a member of this group")]
     NotAGroupMember,
+    #[error("only an admin of this group can do that")]
+    NotAnAdmin,
+    /// Everyone but an admin: the newcomer's client knows no roles, and with it in the group no
+    /// client holds the others to theirs.
+    #[error("only an admin can invite someone whose app doesn't support roles")]
+    InviteNeedsAdmin,
+    #[error("the group needs another admin first")]
+    LastAdmin,
+    /// No copy of the message is kept that its receivers could still read and recognise.
+    #[error("message {0} can't be sent again as it was")]
+    CannotResend(MessageId),
     #[error("you can't start a direct conversation with yourself")]
     CannotMessageSelf,
     #[error("authentication failed: SignerKey({0}) is not valid for participant_id({1})")]

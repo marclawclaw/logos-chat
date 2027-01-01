@@ -7,12 +7,14 @@ use openmls_traits::OpenMlsProvider as _;
 use prost::Message as _;
 
 use super::external::{EpochBeacon, verify_beacon};
-use super::payloads::{EncryptedSdsMessage, GroupV3External, GroupV3ExternalKind, GroupV3Packet};
+use super::payloads::{
+    EncryptedSdsMessage, GroupV3External, GroupV3ExternalKind, GroupV3Packet, message_id_for,
+};
 use super::sealed::{self, ReAddRequest, SealedKind, SealedPayload};
 use super::{delivery_address_from_id, recovery_convo_id};
 use crate::inbox_v2::MlsEphemeralPqProvider;
 use crate::proto::EnvelopeV1;
-use crate::{AddressedEnvelope, SignerKey};
+use crate::{AddressedEnvelope, MessageId, SignerKey};
 
 /// The address a GroupV3 conversation listens on.
 pub fn delivery_address(convo_id: &str) -> String {
@@ -57,13 +59,17 @@ pub fn beacon_signed_by(data: &[u8], convo_id: &str, signer: &SignerKey) -> Opti
 
 /// Whether the envelope is an MLS commit.
 pub fn is_commit(data: &[u8]) -> bool {
-    let Some(content) = message(data).map(EncryptedSdsMessage::into_payload) else {
-        return false;
-    };
-    GroupV3Packet::decode(content.as_ref())
-        .ok()
-        .and_then(|p| p.protocol_message().ok().flatten())
-        .is_some_and(|m| m.content_type() == ContentType::Commit)
+    commit(data).is_some()
+}
+
+/// The epoch the MLS commit in the envelope was made in, and its id, the same each time it goes
+/// out.
+pub fn commit(data: &[u8]) -> Option<(u64, MessageId)> {
+    let content = message(data)?.into_payload();
+    let packet = GroupV3Packet::decode(content.as_ref()).ok()?;
+    let commit = packet.protocol_message().ok()??;
+    (commit.content_type() == ContentType::Commit)
+        .then(|| (commit.epoch().as_u64(), message_id_for(content.as_ref())))
 }
 
 /// The message in `data` with junk for content, still under its sealed header, as anyone who saw

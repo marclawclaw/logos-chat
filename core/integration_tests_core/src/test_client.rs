@@ -47,6 +47,7 @@ pub struct TestClient {
     received_messages: Vec<ReceivedMessage<Vec<u8>>>,
     inbound_errors: Vec<String>,
     tolerate_inbound_errors: bool,
+    observations: Vec<(ConversationId, libchat::Observation)>,
 }
 
 impl TestClient {
@@ -57,6 +58,7 @@ impl TestClient {
             received_messages: vec![],
             inbound_errors: vec![],
             tolerate_inbound_errors: false,
+            observations: vec![],
         }
     }
 
@@ -110,8 +112,20 @@ impl TestClient {
         outcomes
     }
 
+    /// Everything this client observed since it last opened, each with its conversation.
+    pub fn observations(&self, convo_id: &str) -> impl Iterator<Item = &libchat::Observation> {
+        self.observations
+            .iter()
+            .filter(move |(id, _)| id == convo_id)
+            .map(|(_, observation)| observation)
+    }
+
     /// Copy released content to the received buffer.
     fn record_content(&mut self, convo_outcome: &libchat::ConvoOutcome) {
+        let convo_id = &convo_outcome.convo_id;
+        let observed = convo_outcome.observations.iter().cloned();
+        self.observations
+            .extend(observed.map(|observation| (convo_id.clone(), observation)));
         for observation in &convo_outcome.observations {
             let libchat::Observation::Content(data) = observation else {
                 continue;
@@ -219,6 +233,14 @@ pub struct TestHarness<const N: usize> {
 
 impl<const N: usize> TestHarness<N> {
     pub fn new(cb: impl Fn(&TestClient, PayloadOutcome) + 'static) -> Self {
+        Self::with_names(std::array::from_fn(Self::names), cb)
+    }
+
+    /// A harness whose client `i` is an installation of the account `names[i]`.
+    pub fn with_names(
+        names: [String; N],
+        cb: impl Fn(&TestClient, PayloadOutcome) + 'static,
+    ) -> Self {
         const { assert!(N > 0, "TestHarness requires at least one client") };
         const { assert!(N <= 64, "TestHarness supports at most 64 clients") };
 
@@ -231,9 +253,9 @@ impl<const N: usize> TestHarness<N> {
         let ws = TestWakeupService::new();
         let auth = AcceptAllAuth::default();
 
-        for i in 0..N {
+        for (i, name) in names.into_iter().enumerate() {
             let wp = ws.new_provider(i);
-            let ident = TestIdent::new(Self::names(i));
+            let ident = TestIdent::new(name);
 
             addresses.insert(i, ident.signer_key().clone());
             auth.register(&ident);

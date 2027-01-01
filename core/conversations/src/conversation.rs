@@ -12,7 +12,7 @@ pub use crate::errors::ChatError;
 use crate::identity::{Signer, SignerKey, SignerRef};
 use crate::outcomes::ConvoOutcome;
 use crate::service_context::{ConvoContext, ExternalServices, ServiceContext};
-use crate::types::{ConvoMetadata, DebugData, DeliveryInfo};
+use crate::types::{ConvoMetadata, DebugData, DeliveryInfo, GroupChange, GroupRoles};
 use crate::utils::{blake2b_hex, hash_size};
 pub use direct::convo_types::*;
 pub use group_v1::GroupV1Convo;
@@ -83,6 +83,18 @@ pub(crate) trait Convo<S: ExternalServices>:
 
     // Defaults below: a conversation overrides only what it uses.
 
+    /// Publishes a message of ours again, unchanged.
+    fn resend_content(
+        &mut self,
+        _cx: &mut ConvoContext<'_, S>,
+        _message_id: &str,
+    ) -> Result<(), ChatError> {
+        Err(ChatError::UnsupportedFunction(
+            self.id().into(),
+            "Resend".into(),
+        ))
+    }
+
     /// Ids this conversation also receives payloads under, each with the tag its payloads are
     /// handed back with. Not conversations of their own.
     fn additional_convo_ids(&self) -> Vec<(ConversationId, PayloadTag)> {
@@ -128,6 +140,11 @@ pub(crate) trait ConvoBase {
     /// that distinction; today it reflects live membership.
     fn can_send(&self) -> bool;
 
+    /// Whether this participant left. `false` if somebody else removed it.
+    fn has_left(&self) -> bool {
+        false
+    }
+
     // All GroupConvos MUST return ConvoMetadata
     // the return type is Option<_> to support legacy ConvoTypes which
     // are being phased out.
@@ -149,6 +166,42 @@ pub(crate) trait GroupConvo<S: ExternalServices>: Convo<S> + std::fmt::Debug + S
         cx: &mut ConvoContext<'_, S>,
         signer: &[SignerRef],
     ) -> Result<(), ChatError>;
+
+    /// Changes the group's details for everybody in it.
+    fn change(
+        &mut self,
+        _cx: &mut ConvoContext<'_, S>,
+        _change: GroupChange,
+    ) -> Result<(), ChatError> {
+        Err(ChatError::UnsupportedFunction(
+            self.id().into(),
+            "Change details".into(),
+        ))
+    }
+
+    /// Leaves for good, with every installation of ours.
+    fn leave(&mut self, _cx: &mut ConvoContext<'_, S>) -> Result<(), ChatError> {
+        Err(ChatError::UnsupportedFunction(
+            self.id().into(),
+            "Leave".into(),
+        ))
+    }
+
+    fn roles(&self) -> Result<GroupRoles, ChatError> {
+        Err(ChatError::UnsupportedFunction(
+            self.id().into(),
+            "Roles".into(),
+        ))
+    }
+
+    /// Changes asked for here and not yet settled, oldest first.
+    fn pending_changes(&self) -> Vec<GroupChange> {
+        Vec::new()
+    }
+
+    /// Commit what the roles forbid from here on, as an altered client could.
+    #[cfg(feature = "test-support")]
+    fn ignore_roles(&mut self) {}
 
     /// Ask to be re-added after a fork. `next_answerer` asks the next member.
     fn request_readd(
@@ -208,8 +261,8 @@ pub enum ConvoStatus {
     /// The protocol can't bring the conversation into a healthy state. It needs to be
     /// repaired before it can be used again.
     NeedsRepair,
-    /// The conversation has ended. It cannot be repaired, and will not return to
-    /// a Healthy status
+    /// The conversation has ended: this participant left or was removed. It cannot be repaired.
+    /// Only a new invite to it makes it Healthy again.
     Closed,
 }
 

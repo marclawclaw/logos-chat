@@ -8,6 +8,7 @@ use chat_proto::logoschat::reliability::ReliablePayload;
 use openmls::prelude::tls_codec::Deserialize;
 use openmls::prelude::*;
 use prost::Message as _;
+use serde::{Deserialize as SerdeDeserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use tracing::{debug, warn};
 
@@ -16,8 +17,10 @@ use crate::conversation::mls_storage::{KeyPackages, MlsAdapter};
 use crate::conversation::{ConversationIdRef, MessageId};
 use crate::identity::{Signer, SignerKey, SignerRef};
 use crate::inbox_v2::create_invite;
+use crate::kv::ScopedKvStore;
 use crate::service_context::{ConvoContext, ExternalServices, ServiceContext, TxContext};
 use crate::service_traits::AuthService;
+use crate::tracked_delivery::{Reported, TrackedMessage};
 use openmls_traits::crypto::OpenMlsCrypto;
 
 use crate::types::{ConvoMetadata, DebugData};
@@ -32,11 +35,22 @@ use crate::{
     types::AddressedEncryptedPayload,
 };
 
+/// Where the frames we can send again are kept in the conversation's scope.
+const SENT_KEY: &[u8] = b"sent";
 const OUTBOUND_HASH_CACHE_SIZE: usize = 25;
 // A message stays readable until one this many newer from its sender is
 // decrypted. Covers logos-delivery's reconnect backfill: up to 20 missed
 // messages, handed over after newer live ones.
 const OUT_OF_ORDER_TOLERANCE: u32 = 32;
+
+/// A message as it travelled, to send again. Kept for the last [`OUT_OF_ORDER_TOLERANCE`]: a
+/// receiver who read one that much newer can no longer read it.
+#[derive(Serialize, SerdeDeserialize)]
+struct SentFrame {
+    message_id: MessageId,
+    epoch: u64,
+    frame: AddressedEnvelope,
+}
 
 pub struct GroupV1Convo {
     mls_group: MlsGroup,
@@ -336,7 +350,53 @@ impl GroupV1Convo {
             .map_err(ChatError::generic)?;
 
         let msg_bytes = mls_message_out.to_bytes()?;
-        Ok((reliable.message_id, self.envelope(msg_bytes)))
+        let frame = self.envelope(msg_bytes);
+        self.keep_sent(cx.kv, &reliable.message_id, &frame)?;
+        Ok((reliable.message_id, frame))
+    }
+
+    fn keep_sent(
+        &self,
+        kv: ScopedKvStore<'_>,
+        message_id: &str,
+        frame: &AddressedEnvelope,
+    ) -> Result<(), ChatError> {
+        let mut sent = Self::sent_frames(kv)?;
+        sent.push_back(SentFrame {
+            message_id: message_id.to_owned(),
+            epoch: self.mls_group.epoch().as_u64(),
+            frame: frame.clone(),
+        });
+        while sent.len() > OUT_OF_ORDER_TOLERANCE as usize {
+            sent.pop_front();
+        }
+        let bytes = serde_json::to_vec(&sent).map_err(ChatError::generic)?;
+        Ok(kv.put(SENT_KEY, &bytes)?)
+    }
+
+    fn sent_frames(kv: ScopedKvStore<'_>) -> Result<VecDeque<SentFrame>, ChatError> {
+        match kv.get(SENT_KEY)? {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(ChatError::generic),
+            None => Ok(VecDeque::new()),
+        }
+    }
+
+    /// Publishes a message, and has the app told what becomes of it.
+    fn publish_content<S: ExternalServices>(
+        &self,
+        cx: &mut ServiceContext<S>,
+        message_id: &str,
+        frame: AddressedEnvelope,
+    ) -> Result<(), ChatError> {
+        let message = TrackedMessage {
+            convo_id: self.convo_id.clone(),
+            message_id: message_id.to_owned(),
+            reported: Reported::Always,
+        };
+        cx.ds
+            .publish_tracked(frame, message)
+            .map_err(|e| ChatError::Delivery(e.to_string()))
+            .map(drop)
     }
 
     /// Wraps an MLS message for the delivery service, and remembers it so its echo is dropped.
@@ -405,8 +465,22 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
         content: &[u8],
     ) -> Result<MessageId, ChatError> {
         let (message_id, frame) = cx.transaction(|cx| self.seal_message(content, cx))?;
-        Self::publish(cx.services, [frame])?;
+        self.publish_content(cx.services, &message_id, frame)?;
         Ok(message_id)
+    }
+
+    fn resend_content(
+        &mut self,
+        cx: &mut ConvoContext<'_, S>,
+        message_id: &str,
+    ) -> Result<(), ChatError> {
+        let epoch = self.mls_group.epoch().as_u64();
+        let sent = cx
+            .read(|cx| Self::sent_frames(cx.kv))?
+            .into_iter()
+            .find(|sent| sent.message_id == message_id && sent.epoch == epoch)
+            .ok_or_else(|| ChatError::CannotResend(message_id.to_owned()))?;
+        self.publish_content(cx.services, message_id, sent.frame)
     }
 
     fn handle_payload(
@@ -521,10 +595,8 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
         _message_id: &str,
         _info: &DeliveryInfo,
     ) -> Result<(), ChatError> {
-        Err(ChatError::UnsupportedFunction(
-            self.id().into(),
-            "Delivery Report".into(),
-        ))
+        // Nothing in a GroupV1 names a payload by the network's id for it.
+        Ok(())
     }
 }
 

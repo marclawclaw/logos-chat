@@ -12,12 +12,13 @@ use crate::conversation::mls_utils::EpochFingerprint;
 use crate::conversation::{ConvoStatus, MessageId};
 use crate::kv::ScopedKvStore;
 use crate::service_context::ServiceContext;
-use crate::{ChatError, ExternalServices, IdentityProvider as _};
+use crate::{ChatError, ExternalServices, GroupChange, IdentityProvider as _};
 
 use super::beacons::{Beacons, StoredBeacons};
 use super::commits::DeferredCommit;
 use super::debug_data::DebugState;
 use super::finality::{StoredTimeout, Timeout};
+use super::leave::{HeardLeave, Leaving};
 use super::sds_channel::SdsChannel;
 use super::state::Gv3States;
 use super::sync_state::{GroupSyncState, StoredSyncState};
@@ -37,6 +38,10 @@ struct StateOut<'a> {
     sync: StoredSyncState,
     later_epoch_msgs: Vec<(&'a MessageId, StoredMlsMessage)>,
     peer_epochs: Vec<(Vec<u8>, BTreeMap<u64, String>)>,
+    changes: &'a [GroupChange],
+    refused: &'a VecDeque<(Vec<u8>, u64)>,
+    leaving: Option<&'a Leaving>,
+    leaves: &'a [HeardLeave],
 }
 
 /// The group's state as [`load`] reads it back.
@@ -51,6 +56,15 @@ struct StateIn {
     sync: StoredSyncState,
     later_epoch_msgs: Vec<(MessageId, StoredMlsMessage)>,
     peer_epochs: Vec<(Vec<u8>, BTreeMap<u64, String>)>,
+    // What a store written before these existed leaves empty.
+    #[serde(default)]
+    changes: Vec<GroupChange>,
+    #[serde(default)]
+    refused: VecDeque<(Vec<u8>, u64)>,
+    #[serde(default)]
+    leaving: Option<Leaving>,
+    #[serde(default)]
+    leaves: Vec<HeardLeave>,
 }
 
 /// An MLS message as it travels, without the framing that names its kind.
@@ -77,9 +91,37 @@ pub(super) fn store(kv: ScopedKvStore<'_>, group: &GroupV3Convo) -> Result<(), C
             .map(|(message_id, message)| Ok((message_id, message.try_into()?)))
             .collect::<Result<_, ChatError>>()?,
         peer_epochs: data.debug_data.stored(),
+        changes: &data.changes,
+        refused: &data.refused,
+        leaving: data.leaving.as_ref(),
+        leaves: &data.leaves,
     };
     let bytes = serde_json::to_vec(&state).map_err(ChatError::generic)?;
     Ok(kv.put(STATE_KEY, &bytes)?)
+}
+
+/// What a group that replaces another has to know of it.
+#[derive(Default, Deserialize)]
+pub(super) struct Replaced {
+    /// The changes it was still to make.
+    #[serde(default)]
+    pub changes: Vec<GroupChange>,
+    #[serde(default)]
+    leaving: Option<Leaving>,
+}
+
+impl Replaced {
+    /// Reads the group [`store`] last wrote into `kv`.
+    pub(super) fn read(kv: ScopedKvStore<'_>) -> Result<Self, ChatError> {
+        let Some(bytes) = kv.get(STATE_KEY)? else {
+            return Ok(Self::default());
+        };
+        serde_json::from_slice(&bytes).map_err(ChatError::generic)
+    }
+
+    pub(super) fn has_left(&self) -> bool {
+        self.leaving.is_some()
+    }
 }
 
 /// Rebuilds the group [`store`] last wrote into `kv`, around its MLS group and its SDS channel.
@@ -115,6 +157,12 @@ pub(super) fn load<S: ExternalServices>(
         reported_status: ConvoStatus::Paused,
         later_epoch_msgs,
         debug_data: DebugState::restore(state.peer_epochs),
+        changes: state.changes,
+        refused: state.refused,
+        leaving: state.leaving,
+        leaves: state.leaves,
+        #[cfg(feature = "test-support")]
+        ignores_roles: false,
     };
     Ok(GroupV3Convo {
         data,

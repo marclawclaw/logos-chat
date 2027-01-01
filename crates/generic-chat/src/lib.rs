@@ -3,6 +3,7 @@ mod client;
 mod delivery_in_process;
 mod errors;
 mod event;
+mod group;
 mod installation;
 mod members;
 
@@ -11,15 +12,17 @@ pub use client::{ChatClient, DeliveryReport, GroupMetadata, InboundPayload, Tran
 pub use delivery_in_process::{InProcessDelivery, MessageBus};
 pub use errors::ClientError;
 pub use event::Event;
+pub use group::{GroupChange, GroupRoles};
 pub use installation::{IdentityMode, Installation, PendingInstallation};
 pub use members::{AuthenticatedSigner, Signer};
 
 // Re-export types callers need to interact with ChatClient.
 pub use chat_sqlite::{DbKey, SqliteStore, StorageConfig};
 pub use libchat::{
-    AddressedEnvelope, AuthService, ConversationClass, ConversationId, ConvoMetadata, ConvoStatus,
-    DeliveryInfo, DeliveryMsgId, DeliveryService, GroupV2Config, IdentityProvider, IdentityStore,
-    KvStore, MessageId, PublishReceipt, PublishedId, RegistrationService, StorageError,
+    AddressedEnvelope, AuthService, ChangeFailure, ConversationClass, ConversationId,
+    ConvoMetadata, ConvoStatus, DeliveryInfo, DeliveryMsgId, DeliveryService, GroupV2Config,
+    IdentityProvider, IdentityStore, InvitePolicy, KvStore, MessageId, PublishReceipt, PublishedId,
+    RegistrationService, Role, StorageError,
 };
 #[cfg(feature = "debug-data")]
 pub use libchat::{DebugData, DebugEvent, IgnoreReason, LossReason, SdsDependency};

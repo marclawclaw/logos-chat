@@ -52,3 +52,14 @@ pub(super) fn send_content<S: ExternalServices>(
     let message_id = data.send_frame(cx, frame)?;
     Ok(StateUpdate::stay(message_id))
 }
+
+pub(super) fn resend_content<S: ExternalServices>(
+    data: &mut GroupV3ConvoData,
+    cx: &mut TxContext<'_, S>,
+    message_id: &str,
+) -> Result<StateUpdate<()>, ChatError> {
+    let epoch = data.mls_group.epoch().as_u64();
+    let message = data.channel.resend(cx.services, message_id, epoch)?;
+    data.outbox.push(message);
+    Ok(StateUpdate::stay(()))
+}

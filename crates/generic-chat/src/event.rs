@@ -8,9 +8,10 @@
 
 use std::sync::Arc;
 
-use libchat::{ConversationClass, ConvoStatus, SignerKey};
+use libchat::{ChangeFailure, ConversationClass, ConvoStatus, SignerKey};
+use logos_account::AccountAddr;
 
-use crate::AuthenticatedSigner;
+use crate::{AuthenticatedSigner, GroupChange};
 
 /// A discrete chat event.
 ///
@@ -48,6 +49,22 @@ pub enum Event {
         message_id: String,
         acked_by: SignerKey,
     },
+    /// The network took a message this client sent. Says nothing of who has it. Only a transport
+    /// that learns this reports it, and it comes again when the message goes out again.
+    MessageSent {
+        convo_id: Arc<str>,
+        message_id: String,
+    },
+    /// The transport gave up on a message this client sent. Try again with
+    /// [`ChatClient::resend_message`](crate::ChatClient::resend_message). A GroupV3 or DirectV2
+    /// conversation also tries again by itself for a while: a [`Self::MessageSent`] or
+    /// [`Self::MessageDelivered`] may still follow.
+    MessageFailed {
+        convo_id: Arc<str>,
+        message_id: String,
+        /// The transport's reason, if it gave one.
+        reason: Option<String>,
+    },
     /// At least one other signer has received a message this client sent.
     MessageDelivered {
         convo_id: Arc<str>,
@@ -74,16 +91,44 @@ pub enum Event {
     ConversationMembersChanged {
         convo_id: Arc<str>,
     },
+    /// A group's name, description, admins or invite policy changed, whoever changed it. Read them
+    /// again with [`ChatClient::group_metadata`](crate::ChatClient::group_metadata) and
+    /// [`ChatClient::group_roles`](crate::ChatClient::group_roles).
+    ConversationDetailsChanged {
+        convo_id: Arc<str>,
+    },
+    /// A change this client asked for is made.
+    GroupChangeMade {
+        convo_id: Arc<str>,
+        change: GroupChange,
+    },
+    /// A change this client asked for was not made, and will not be.
+    GroupChangeFailed {
+        convo_id: Arc<str>,
+        change: GroupChange,
+        reason: ChangeFailure,
+    },
+    /// Another member's change won over this client's invite, so these accounts were not added.
+    /// Nothing invites them again: call
+    /// [`ChatClient::add_group_participants`](crate::ChatClient::add_group_participants).
+    InviteLost {
+        convo_id: Arc<str>,
+        accounts: Vec<AccountAddr>,
+    },
     /// A conversation's [`ConvoStatus`] changed. On [`ConvoStatus::NeedsRepair`]
     /// this member can no longer read part of the group; ask to be re-added with
-    /// [`ChatClient::request_readd`](crate::ChatClient::request_readd).
+    /// [`ChatClient::request_readd`](crate::ChatClient::request_readd). On [`ConvoStatus::Closed`]
+    /// this account left or was removed, see
+    /// [`ChatClient::has_left`](crate::ChatClient::has_left). A closed conversation is reported
+    /// again each time the client opens.
     ConversationStatusChanged {
         convo_id: Arc<str>,
         status: ConvoStatus,
     },
-    /// A re-add this member asked for landed: the group is readable again,
-    /// from the commit that re-added it on. Messages sent on the other branch
-    /// meanwhile are not recovered.
+    /// The group is readable again, from the commit that added this member
+    /// back on: a re-add it asked for landed, or somebody invited it to a group
+    /// it had left or been removed from. Messages sent meanwhile, or on the
+    /// other branch, are not recovered.
     ConversationRejoined {
         convo_id: Arc<str>,
     },

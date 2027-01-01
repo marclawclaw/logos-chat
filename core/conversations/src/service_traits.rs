@@ -33,6 +33,11 @@ pub trait DeliveryService: Debug {
     /// it ever does.
     fn publish(&mut self, envelope: AddressedEnvelope) -> Result<PublishedId, Self::Error>;
     fn subscribe(&mut self, delivery_address: &str) -> Result<(), Self::Error>;
+    /// Stops delivering what is published on `delivery_address`, when the client is done with it.
+    /// A service that can't may ignore this, and so goes on carrying payloads nobody reads.
+    fn unsubscribe(&mut self, _delivery_address: &str) -> Result<(), Self::Error> {
+        Ok(())
+    }
     /// Asks for the payloads on `delivery_address` that `delivery_msg_ids` name, and returns before
     /// they arrive: a store answers over the network, and Core calls this while handling another
     /// payload. They come later, through Core::handle_payload like any inbound payload.

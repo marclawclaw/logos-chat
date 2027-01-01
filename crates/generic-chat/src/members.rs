@@ -58,7 +58,7 @@ pub(crate) fn account_id(account: &AccountAddr) -> ParticipantId {
 }
 
 /// The account a participant id names.
-fn account_of(participant_id: &ParticipantId) -> Result<AccountAddr, ClientError> {
+pub(crate) fn account_of(participant_id: &ParticipantId) -> Result<AccountAddr, ClientError> {
     AccountAddr::try_from(participant_id.as_bytes())
         .map_err(|_| ClientError::InvalidAccountAddress(participant_id.to_string()))
 }

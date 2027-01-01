@@ -71,6 +71,14 @@ where
         self.inner_group.send_content(cx, content)
     }
 
+    fn resend_content(
+        &mut self,
+        cx: &mut ConvoContext<'_, S>,
+        message_id: &str,
+    ) -> Result<(), ChatError> {
+        self.inner_group.resend_content(cx, message_id)
+    }
+
     fn handle_payload(
         &mut self,
         cx: &mut ConvoContext<'_, S>,
@@ -86,13 +94,10 @@ where
 
     fn handle_delivery_report(
         &mut self,
-        _message_id: &str,
-        _info: &DeliveryInfo,
+        message_id: &str,
+        info: &DeliveryInfo,
     ) -> Result<(), ChatError> {
-        Err(ChatError::UnsupportedFunction(
-            self.id().into(),
-            "Delivery Report".into(),
-        ))
+        Convo::<S>::handle_delivery_report(&mut self.inner_group, message_id, info)
     }
 }
 

@@ -1,8 +1,9 @@
 //! Putting a forked member back. The member seals a [`ReAddRequest`] to one
 //! other branch's external key; one member of that branch repairs it with
-//! `Remove(stale leaf) + Add(fresh KeyPackage)` and sends the Welcome.
+//! `Remove(stale leaf) + Add(fresh KeyPackage)` and sends the Welcome. In a
+//! group with roles the commit carries the request, which is what lets a
+//! member who is no admin make it.
 
-use crate::conversation::mls_storage::MlsAdapter;
 use std::collections::VecDeque;
 
 use openmls::group::{MlsGroup, StagedCommit};
@@ -15,6 +16,7 @@ use tracing::{debug, info, warn};
 use super::beacons::Beacons;
 use super::external::Branch;
 use super::payloads::GroupV3External;
+use super::roles::{Changes, ProofKind};
 use super::sealed::{self, ReAddRequest, SealedKind, SealedMessage, SealedPayload};
 use super::{GroupV3ConvoData, READD_WELCOME_WAIT};
 use crate::conversation::mls_utils::{EpochFingerprint, fetch_key_packages};
@@ -259,6 +261,10 @@ impl GroupV3ConvoData {
             debug!(convo = %self.convo_id, "re-add request deferred: a commit is pending");
             return Ok(self.default_outcome());
         }
+        if self.leaving.is_some() {
+            debug!(convo = %self.convo_id, "re-add request left to others: we left");
+            return Ok(self.default_outcome());
+        }
         let roster: Vec<_> = self
             .mls_group
             .members()
@@ -290,7 +296,7 @@ impl GroupV3ConvoData {
         };
 
         let signer = SignerKey::from(req.signer_key.as_ref());
-        let key_packages = match fetch_key_packages(cx.services, std::iter::once(&signer)) {
+        let mut key_packages = match fetch_key_packages(cx.services, std::iter::once(&signer)) {
             Ok(kps) => kps,
             Err(e) => {
                 warn!(convo = %self.convo_id, error = %e, "no usable KeyPackage for a re-add");
@@ -298,7 +304,20 @@ impl GroupV3ConvoData {
             }
         };
 
-        self.readd(cx, stale, key_packages)?;
+        // A commit's author vouches for whom it adds, and may not pass a stranger off as the asker.
+        let stale_leaf = self.mls_group.member_at(stale);
+        key_packages.retain(|kp| {
+            let fresh = kp.leaf_node();
+            stale_leaf
+                .as_ref()
+                .is_some_and(|stale| *fresh.credential() == stale.credential)
+        });
+        if key_packages.is_empty() {
+            warn!(convo = %self.convo_id, "the asker's KeyPackage names another participant");
+            return Ok(self.default_outcome());
+        }
+
+        self.readd(cx, stale, key_packages, Some(ProofKind::ReAdd(req)))?;
         info!(convo = %self.convo_id, %signer, "re-add committed; merged once finalized");
 
         // Signers change when the commit is finalized, which reports it.
@@ -310,6 +329,7 @@ impl GroupV3ConvoData {
     pub(super) fn note_readds(&mut self, readded: Vec<Vec<u8>>) {
         let epoch = self.mls_group.epoch().as_u64();
         for key in readded {
+            self.refused.retain(|(author, _)| *author != key);
             if self.readds.len() == READDS_RETAINED {
                 self.readds.pop_front();
             }
@@ -330,7 +350,7 @@ impl GroupV3ConvoData {
             .ok_or_else(|| ChatError::generic("not a member"))?
             .index;
         let key_packages = fetch_key_packages(cx.services, std::iter::once(signer))?;
-        self.readd(cx, stale, key_packages)
+        self.readd(cx, stale, key_packages, None)
     }
 
     /// `Remove` and `Add` in one commit, so the member is never out of the
@@ -340,29 +360,15 @@ impl GroupV3ConvoData {
         cx: &mut TxContext<'_, S>,
         stale: LeafNodeIndex,
         key_packages: Vec<KeyPackage>,
+        proof: Option<ProofKind>,
     ) -> Result<(), ChatError> {
-        let joiner_keys = self.channel.joiner_keys_extension(&self.mls_group)?;
-        let bundle = self
-            .mls_group
-            .commit_builder()
-            .propose_removals([stale])
-            .propose_adds(key_packages.iter().cloned())
-            .load_psks(&MlsAdapter::Convo(cx.kv))
-            .map_err(ChatError::generic)?
-            .create_group_info_with_extensions([joiner_keys])
-            .map_err(ChatError::generic)?
-            // Only the Welcome's encrypted GroupInfo: an exported one would carry the keys.
-            .create_group_info(false)
-            .build(
-                &cx.services.crypto,
-                &cx.services.crypto,
-                &cx.services.mls_identity,
-                |_| true,
-            )
-            .map_err(ChatError::generic)?
-            .stage_commit(&cx.mls())
-            .map_err(ChatError::generic)?;
-        let (commit, welcome, _) = bundle.into_messages();
+        let changes = Changes {
+            removed: vec![stale],
+            added: key_packages.clone(),
+            proof,
+            ..Changes::default()
+        };
+        let (commit, welcome) = self.stage_changes(cx, changes)?;
         let welcome = welcome.ok_or_else(|| ChatError::generic("a re-add produced no Welcome"))?;
 
         let start = self.send_pending_commit(cx, commit)?;
@@ -585,6 +591,7 @@ mod tests {
 
         use super::*;
         use crate::conversation::group_v3::external::tests::Member;
+        use crate::conversation::mls_extensions::ConvoMetaInfo;
         use crate::conversation::mls_groups::{group_create_config, group_join_config};
 
         fn parse(msg: MlsMessageOut) -> MlsMessageBodyIn {
@@ -642,7 +649,7 @@ mod tests {
             let mut group = MlsGroup::new(
                 &saro.p,
                 &saro,
-                &group_create_config("", ""),
+                &group_create_config(&ConvoMetaInfo::new("", "")),
                 saro.credential(),
             )
             .expect("group");
