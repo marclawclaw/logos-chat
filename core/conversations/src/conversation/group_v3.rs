@@ -15,6 +15,8 @@ mod finality;
 mod handlers;
 #[cfg(any(test, feature = "test-support"))]
 pub mod inspect;
+mod invitations;
+mod past_epochs;
 mod payloads;
 mod readd;
 mod sds_channel;
@@ -68,6 +70,8 @@ use super::mls_utils::{fetch_key_packages, member_diff, unique};
 use self::beacons::Beacons;
 use self::commits::DeferredCommit;
 use self::debug_data::DebugState;
+use self::invitations::Invitations;
+use self::past_epochs::PastEpochs;
 use self::payloads::EncryptedSdsMessage;
 use self::sds_channel::{MAX_GROUP_ID_LEN, SDS_TICK_INTERVAL, SdsChannel};
 use self::sds_fs::{ReliabilityKeys, WelcomeKeys};
@@ -302,6 +306,9 @@ struct GroupV3ConvoData {
     reported_status: ConvoStatus,
     later_epoch_msgs: Vec<(super::MessageId, ProtocolMessage)>,
     debug_data: DebugState,
+    past_epochs: PastEpochs,
+    invitations: Invitations,
+    self_repair: readd::SelfRepair,
 }
 
 impl GroupV3ConvoData {
@@ -445,6 +452,9 @@ impl GroupV3ConvoData {
             reported_status: ConvoStatus::Paused,
             later_epoch_msgs: Vec::with_capacity(MAX_LATER_EPOCH_MSGS),
             debug_data: DebugState::default(),
+            past_epochs: PastEpochs::default(),
+            invitations: Invitations::default(),
+            self_repair: readd::SelfRepair::default(),
         })
     }
 }
@@ -578,7 +588,25 @@ impl GroupV3ConvoData {
 
     /// Our own `SyncStatus`.
     fn sync_status(&self) -> SyncStatus {
-        self.sync.local_status(&self.signer_keys())
+        let roster = self.signer_keys();
+        let status = self.sync.local_status(&roster);
+        // Packet headers show a split, but members see different headers. So the beacons say who
+        // moves if they can, as they also say whom to ask and who answers.
+        match (self.beacons.we_move(&roster), status) {
+            (Some(true), _) => SyncStatus::Forked,
+            (Some(false), SyncStatus::Forked) => SyncStatus::Synced,
+            _ => status,
+        }
+    }
+
+    /// Whether to ask the other branch of a split group to take us back in. Also while it is unclear
+    /// who moves, or both sides could think that the other does. A member that outranks us refuses.
+    fn should_ask(&self) -> bool {
+        let roster = self.signer_keys();
+        match self.beacons.we_move(&roster) {
+            Some(we_move) => we_move,
+            None => self.beacons.seal_target().is_ok() && self.sync.diverged(&roster),
+        }
     }
 
     /// Each current signer's key, ours included.
@@ -611,8 +639,15 @@ impl GroupV3ConvoData {
             Some(external::Inbound::Beacon(beacon)) => {
                 let crypto = &cx.services.crypto;
                 let keys = self.mls_group.members().map(|m| m.signature_key);
-                self.beacons
+                let heard = self
+                    .beacons
                     .receive_frame(crypto, &self.convo_id, keys, beacon, frame);
+                // A joiner sends its beacon as it joins.
+                if let Some(external::Branch { epoch, epoch_id }) = heard {
+                    for signer in self.beacons.signers_of(epoch, &epoch_id) {
+                        self.invitations.reached(&signer, epoch, &epoch_id);
+                    }
+                }
                 Ok(self.default_outcome())
             }
             Some(external::Inbound::Sealed(msg)) => self.receive_sealed(cx, msg),
@@ -729,7 +764,7 @@ where
         cx.services
             .wakeup_service
             .wakeup_in(SDS_TICK_INTERVAL, self.data.convo_id.clone());
-        self.transaction(cx, |convo, cx| {
+        let outcome = self.transaction(cx, |convo, cx| {
             let data = &mut convo.data;
             let output = data.channel.tick(cx.services);
             let mut observations = data.handle_sds_output(cx, output);
@@ -749,6 +784,14 @@ where
                     }
                 }
             }
+            if data.sync.diverged(&data.signer_keys()) {
+                data.beacons.send_again(cx.services.clock.now());
+            }
+            let invitations = data
+                .invitations
+                .due(&data.mls_group, cx.services.clock.now());
+            data.outbox
+                .extend(invitations.into_iter().map(Outgoing::Plain));
 
             let mut outcome = ConvoOutcome {
                 observations,
@@ -756,7 +799,9 @@ where
             };
             data.report_status(&mut outcome);
             Ok(outcome)
-        })
+        })?;
+        self.data.repair_if_due(cx.services);
+        Ok(outcome)
     }
 
     fn handle_delivery_report(

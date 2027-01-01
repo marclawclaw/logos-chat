@@ -160,6 +160,10 @@ It speaks the same protocol as the original. A change that alters what goes over
 | `message-types` encodes a body of any content type (`encode_content`), and keeps the body when it decodes a type it does not know | Same envelope as the original |
 | Conversations are kept in the store and loaded when a client opens (upstream's draft #409), and a client reopens without its registry | Nothing |
 | `create_direct_conversation_v2` makes a direct conversation that reports delivery. `create_direct_conversation` still makes the kind that every released version reads | Upstream's own DirectV2. No released version reads it, its development version does |
+| Invitations, and everything in a direct conversation, are sent again until the other side shows that it has them. The sender waits longer each time, and gives up in the end | The same bytes again. Released versions ignore them, but 0.4.1 logs an error for each |
+| A group message written just before a membership change is still read after it. Each client keeps the keys of the last 5 epochs for that | Nothing |
+| A group message that waits for an earlier one nobody can supply is shown after 10 minutes, where it was thrown away | Nothing |
+| A group that two membership changes split agrees on who has to come back, and they ask on their own after 10 minutes | Upstream's own request and beacon, sent more often |
 
 ## License
 

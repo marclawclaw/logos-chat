@@ -59,6 +59,10 @@ impl GroupV3ConvoData {
             .members()
             .any(|member| member.signature_key == sender.as_bytes());
         if is_signer {
+            for (epoch, fingerprint) in epoch_data.iter() {
+                self.invitations
+                    .reached(&sender, epoch, &fingerprint.to_string());
+            }
             self.sync
                 .on_epoch_data(sender, epoch_data, arrived.lamport_timestamp);
         }
@@ -87,7 +91,11 @@ impl GroupV3ConvoData {
         protocol_message: ProtocolMessage,
     ) -> Result<ConvoOutcome, ChatError> {
         let heard = trace::heard(self, &message_id, &protocol_message);
-        if protocol_message.epoch() < self.mls_group.epoch() {
+        // Content from just before a commit still opens. OpenMLS opens no commit from a past epoch.
+        if protocol_message.epoch() < self.mls_group.epoch()
+            && (protocol_message.is_handshake_message()
+                || !self.past_epochs.holds(protocol_message.epoch().as_u64()))
+        {
             debug!(convo = %self.convo_id, epoch = protocol_message.epoch().as_u64(), "dropping message from past epoch");
             trace::dropped(heard);
             return Ok(self.default_outcome());
@@ -142,12 +150,15 @@ impl GroupV3ConvoData {
         message_id: MessageId,
         processed: ProcessedMessage,
     ) -> Result<ConvoOutcome, ChatError> {
+        let epoch = processed.epoch().as_u64();
         // Resolved before `into_content` consumes the message.
         let sender = match processed.sender() {
+            Sender::Member(index) if processed.epoch() < self.mls_group.epoch() => {
+                self.past_epochs.sender(&self.mls_group, epoch, *index)
+            }
             Sender::Member(index) => self.mls_group.member_at(*index),
             _ => None,
         };
-        let epoch = processed.epoch().as_u64();
 
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(msg) => {

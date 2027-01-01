@@ -157,6 +157,15 @@ impl GroupSyncState {
         }
     }
 
+    /// Whether one of `signer_keys` was last heard on another branch than ours.
+    pub(crate) fn diverged(&self, signer_keys: &[SignerKey]) -> bool {
+        let histories = self.signer_epoch_histories(signer_keys);
+        let Some(own) = histories.iter().find(|h| *h.signer_key == self.own) else {
+            return false;
+        };
+        histories.iter().any(|history| history.differs(own))
+    }
+
     /// Our own `SyncStatus`.
     pub(crate) fn local_status(&self, signer_keys: &[SignerKey]) -> SyncStatus {
         self.status(&self.own, signer_keys)

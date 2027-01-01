@@ -267,3 +267,36 @@ fn a_joiners_first_message_confirms_it() {
 
     assert_eq!(sync_of(&mut h, SARO, &convo, RAYA), "synced");
 }
+
+/// Saro and Raya each add Pax, and each alone finalizes their own commit, one member a side as far
+/// as the other can tell. Nobody's app asks for a repair, yet all three end up together.
+#[test]
+fn an_evenly_split_group_mends_itself() {
+    let (mut h, convo) = group_of_saro_and_raya();
+    fork(&mut h, &convo, group_v3_wire::is_beacon);
+    for i in 0..4 {
+        h.client_mut(i).ds().accept_all_publishes();
+    }
+    for _ in 0..1800 {
+        h.process(Duration::from_secs(1));
+    }
+
+    let said: [(usize, &[u8]); 3] = [(SARO, b"saro"), (RAYA, b"raya"), (PAX, b"pax")];
+    for (who, text) in said {
+        h.client_mut(who).send_content(&convo, text).unwrap();
+    }
+    h.process_until(|h| {
+        (0..3).all(|reader| {
+            let others = said.iter().filter(|(who, _)| *who != reader);
+            others
+                .clone()
+                .all(|(_, text)| h.client(reader).check(&convo, text))
+        })
+    });
+    for i in 0..3 {
+        assert_eq!(
+            h.client(i).convo_status(&convo).unwrap(),
+            ConvoStatus::Healthy
+        );
+    }
+}

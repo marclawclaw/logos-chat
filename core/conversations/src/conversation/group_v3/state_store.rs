@@ -18,6 +18,8 @@ use super::beacons::{Beacons, StoredBeacons};
 use super::commits::DeferredCommit;
 use super::debug_data::DebugState;
 use super::finality::{StoredTimeout, Timeout};
+use super::invitations::Invitations;
+use super::past_epochs::PastEpochs;
 use super::sds_channel::SdsChannel;
 use super::state::Gv3States;
 use super::sync_state::{GroupSyncState, StoredSyncState};
@@ -37,6 +39,8 @@ struct StateOut<'a> {
     sync: StoredSyncState,
     later_epoch_msgs: Vec<(&'a MessageId, StoredMlsMessage)>,
     peer_epochs: Vec<(Vec<u8>, BTreeMap<u64, String>)>,
+    past_epochs: &'a PastEpochs,
+    invitations: &'a Invitations,
 }
 
 /// The group's state as [`load`] reads it back.
@@ -51,6 +55,11 @@ struct StateIn {
     sync: StoredSyncState,
     later_epoch_msgs: Vec<(MessageId, StoredMlsMessage)>,
     peer_epochs: Vec<(Vec<u8>, BTreeMap<u64, String>)>,
+    // Missing in what an earlier version stored.
+    #[serde(default)]
+    past_epochs: PastEpochs,
+    #[serde(default)]
+    invitations: Invitations,
 }
 
 /// An MLS message as it travels, without the framing that names its kind.
@@ -77,6 +86,8 @@ pub(super) fn store(kv: ScopedKvStore<'_>, group: &GroupV3Convo) -> Result<(), C
             .map(|(message_id, message)| Ok((message_id, message.try_into()?)))
             .collect::<Result<_, ChatError>>()?,
         peer_epochs: data.debug_data.stored(),
+        past_epochs: &data.past_epochs,
+        invitations: &data.invitations,
     };
     let bytes = serde_json::to_vec(&state).map_err(ChatError::generic)?;
     Ok(kv.put(STATE_KEY, &bytes)?)
@@ -115,6 +126,9 @@ pub(super) fn load<S: ExternalServices>(
         reported_status: ConvoStatus::Paused,
         later_epoch_msgs,
         debug_data: DebugState::restore(state.peer_epochs),
+        past_epochs: state.past_epochs,
+        invitations: state.invitations,
+        self_repair: Default::default(),
     };
     Ok(GroupV3Convo {
         data,

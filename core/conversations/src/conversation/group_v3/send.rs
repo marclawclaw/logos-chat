@@ -122,7 +122,7 @@ impl GroupV3ConvoData {
             return;
         };
         match self.publish_external(cx, GroupV3External::beacon(beacon.clone())) {
-            Ok(()) => self.beacons.sent(),
+            Ok(()) => self.beacons.sent(now),
             Err(e) => {
                 warn!(convo = %self.convo_id, error = %e, "beacon not sent");
                 self.beacons.failed(now);

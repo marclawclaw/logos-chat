@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use openmls::group::MlsGroup;
-use sds::{Channel, Config, Event, SDSRecord, StartPoint};
+use sds::{Channel, Config, Event, LossReason, SDSRecord, StartPoint};
 use tracing::{debug, warn};
 
 use crate::conversation::ConversationId;
@@ -22,9 +22,12 @@ use super::{debug_events, delivery_address_from_id};
 
 pub(super) const SDS_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long a message waits for the ones its history names.
+const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// The longest delivery id kept as a retrieval hint, so a full header still encrypts under
 /// `MAX_ENCRYPTED_HEADER_LEN`. A message without a hint can't be fetched: a member missing it waits
-/// for the sender's resend or gives up after the dependency timeout.
+/// for the sender's resend, or goes on without it after [`DEPENDENCY_TIMEOUT`].
 const MAX_RETRIEVAL_HINT_LEN: usize = 256;
 
 /// The longest MLS group id we join. Every encrypted header carries it, hex-encoded, as the SDS
@@ -111,6 +114,7 @@ impl SdsChannel {
         // messages as their own.
         let mut config = Config::new(cx.mls_identity.signer_key().to_string(), convo_id);
         config.repair = None;
+        config.dependency_timeout_ms = DEPENDENCY_TIMEOUT.as_millis() as u64;
         config.start = start;
         config
     }
@@ -227,10 +231,52 @@ impl SdsChannel {
     }
 
     pub(super) fn tick<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) -> SdsOutput {
-        let events = self.channel.tick(now_ms(cx), &mut rand_0_10::rng());
+        let events = self.tick_channel(now_ms(cx));
         let mut output = SdsOutput::default();
         self.handle_events(cx, events, &mut output);
         output
+    }
+
+    /// SDS drops a message whose causal history stays incomplete for too long. We release it then
+    /// instead, without what is missing: a member who joined, or came back from another branch, may
+    /// wait for a message that nobody can give them, and everything later waits with it.
+    fn tick_channel(&mut self, now_ms: u64) -> Vec<Event> {
+        let timeout_ms = DEPENDENCY_TIMEOUT.as_millis() as u64;
+        let mut waiting = self.channel.state().pending_deliveries;
+        waiting.retain(|delivery| now_ms >= delivery.received_at_ms + timeout_ms);
+        waiting.sort_by_key(|delivery| delivery.lamport_timestamp);
+
+        let mut events = self.channel.tick(now_ms, &mut rand_0_10::rng());
+        for mut delivery in waiting {
+            let message_id = &delivery.record.header.message_id;
+            let expired = events.iter().position(|event| {
+                matches!(event, Event::Lost { message_id: id, reason: LossReason::Expired }
+                    if id == message_id)
+            });
+            let Some(expired) = expired else {
+                continue;
+            };
+            debug!(convo = %self.convo_id, %message_id, "releasing a message without its history");
+            let mut known: HashSet<_> = self.channel.history().into_iter().collect();
+            // One that came later still has time to get its own history.
+            let held = self.channel.state().pending_deliveries.into_iter();
+            known.extend(held.map(|held| held.record.header.message_id));
+            let header = &mut delivery.record.header;
+            header
+                .causal_history
+                .retain(|entry| known.contains(&entry.message_id));
+            match self
+                .channel
+                .receive(delivery.record, delivery.retrieval_hint, now_ms)
+            {
+                Ok(released) => {
+                    events.remove(expired);
+                    events.extend(released);
+                }
+                Err(e) => warn!(convo = %self.convo_id, error = %e, "sds refused a held record"),
+            }
+        }
+        events
     }
 
     /// Keeps the id the delivery service learned for `message_id` as its retrieval hint.
