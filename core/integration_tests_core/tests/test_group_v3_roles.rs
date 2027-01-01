@@ -163,6 +163,32 @@ fn a_rename_and_an_invite_at_once_both_end_somewhere() {
     }
 }
 
+/// Raya invites as Saro leaves invites to the admins. If hers loses it can't be made again, and she
+/// learns that.
+#[test]
+fn an_invite_the_roles_forbid_by_now_is_given_up() {
+    for _ in 0..8 {
+        let (mut h, convo) = group();
+        let mira = h.mira().account();
+        h.saro()
+            .group_change(&convo, GroupChange::InvitePolicy(InvitePolicy::Admins))
+            .unwrap();
+        h.raya()
+            .group_add_participants(&convo, std::slice::from_ref(&mira))
+            .unwrap();
+        settle(&mut h);
+        settle(&mut h);
+
+        let lost = h
+            .client(RAYA)
+            .observations(&convo)
+            .filter(|o| matches!(o, Observation::InviteLost(who) if who[0].participant_id == mira))
+            .count();
+        let joined = h.client(MIRA).convo_count();
+        assert_eq!(lost + joined, 1, "lost {lost}, joined {joined}");
+    }
+}
+
 #[test]
 fn two_renames_at_once_end_in_one_name() {
     let (mut h, convo) = group();
