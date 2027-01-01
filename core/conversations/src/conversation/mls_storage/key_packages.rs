@@ -1,12 +1,16 @@
-use crate::kv::ScopedKvStore;
+use crate::kv::{KvTransaction, ScopedKvStore};
+use crate::storage::{Namespace, StorageError};
 use openmls_traits::storage::{CURRENT_VERSION, Entity, Key};
 
 use super::MlsStorageError;
-use super::format::{decode, encode, sub_key};
+use super::format::{decode, encode, sub_key, sub_key_prefix};
 
 const KEY_PACKAGE: &str = "key_package";
 
-/// The key packages this installation has created.
+/// Owned by no conversation type, so it must not match any type's name.
+pub(super) const NAMESPACE: Namespace = Namespace::new("KeyPackages");
+
+/// The key packages a signer has created.
 ///
 /// They are stored outside every conversation's scope. A welcome uses one before its conversation
 /// exists.
@@ -16,8 +20,11 @@ pub(crate) struct KeyPackages<'a> {
 }
 
 impl<'a> KeyPackages<'a> {
-    pub(crate) fn new(kv: ScopedKvStore<'a>) -> Self {
-        Self { kv }
+    /// The key packages of `signer_id`, the hex of a signer key, on the open transaction.
+    pub(crate) fn for_signer(tx: &'a KvTransaction<'_>, signer_id: &'a str) -> Self {
+        Self {
+            kv: tx.scope(NAMESPACE, signer_id),
+        }
     }
 
     pub(crate) fn write(
@@ -38,6 +45,14 @@ impl<'a> KeyPackages<'a> {
             .get(&sub_key(KEY_PACKAGE, hash_ref)?)?
             .map(|bytes| decode(&bytes))
             .transpose()
+    }
+
+    /// Whether the signer has any.
+    pub(crate) fn any(&self) -> Result<bool, StorageError> {
+        Ok(!self
+            .kv
+            .scan_prefix(&sub_key_prefix(KEY_PACKAGE))?
+            .is_empty())
     }
 
     pub(crate) fn delete(

@@ -1,0 +1,237 @@
+//! What a GroupV3 member finds when it comes back after being closed for a while.
+
+use std::ops::Range;
+use std::time::Duration;
+
+use integration_tests_core::TestHarness;
+use libchat::{ConversationClass, DeliveryMsgId, DeliveryService, KvTransaction, Namespace};
+use libchat::{ConvoStatus, PayloadOutcome};
+
+const SARO: usize = 0;
+const RAYA: usize = 1;
+
+/// Steps virtual time past the commit finalization delay and SDS's last resend.
+fn let_time_pass<const N: usize>(h: &mut TestHarness<N>) {
+    for _ in 0..600 {
+        h.process(Duration::from_secs(1));
+    }
+}
+
+/// Hands `member` what its addresses carried, oldest first, as a store node would. `ids` picks the
+/// payloads: the broadcaster's ids count up from 0.
+fn replay<const N: usize>(h: &mut TestHarness<N>, member: usize, ids: Range<u64>) {
+    h.tolerate_inbound_errors();
+    let ids: Vec<DeliveryMsgId> = ids
+        .map(|id| DeliveryMsgId::from(id.to_be_bytes().to_vec()))
+        .collect();
+    for address in h.client(member).delivery_addresses() {
+        let ds = h.client_mut(member).ds();
+        ds.fetch_messages(&address, &ids).unwrap();
+    }
+    h.process(Duration::ZERO);
+}
+
+fn member_count<const N: usize>(h: &mut TestHarness<N>, member: usize, convo: &str) -> usize {
+    let signers = h.client(member).group_signers(convo);
+    signers.map_or(0, |signers| signers.len())
+}
+
+/// Saro and Raya hear each other, so they hold the same state of `convo`.
+fn saro_and_raya_hear_each_other<const N: usize>(h: &mut TestHarness<N>, convo: &str) {
+    for (from, to) in [(SARO, RAYA), (RAYA, SARO)] {
+        let text = format!("from {from}");
+        h.client_mut(from)
+            .send_content(convo, text.as_bytes())
+            .unwrap();
+        h.process_until(|h| h.client(to).check(convo, text.as_bytes()));
+    }
+}
+
+/// Saro writes 25 messages while Raya is closed, more than one history names, and Pax reads them,
+/// so Saro resends none. Nobody writes once Raya is back. The others' syncs name the last ones,
+/// and each message she fetches names the ones before it. One member syncs every 30 to 45 seconds,
+/// at random, so it takes a few rounds when her own sync comes first.
+#[test]
+fn a_member_fetches_what_it_missed_though_nobody_writes_again() {
+    let mut h = TestHarness::<3>::new(|_, _| {});
+    let others = [h.raya().account(), h.pax().account()];
+    let convo = h.saro().create_group_convo_v3(&others, "", "").unwrap();
+    h.process_until(|h| h.raya().convo_count() == 1 && h.pax().convo_count() == 1);
+
+    h.close(RAYA);
+    let texts: Vec<String> = (0..25).map(|i| format!("message {i}")).collect();
+    for text in &texts {
+        h.saro().send_content(&convo, text.as_bytes()).unwrap();
+        h.process(Duration::from_secs(1));
+    }
+    let_time_pass(&mut h);
+    h.restart(RAYA);
+
+    h.process_until_within("raya reads all of them", Duration::from_mins(10), |h| {
+        h.raya().received_messages().len() == texts.len()
+    });
+    let read: Vec<&[u8]> = h
+        .raya()
+        .received_messages()
+        .iter()
+        .map(|message| message.contents.as_slice())
+        .collect();
+    let sent: Vec<&[u8]> = texts.iter().map(|text| text.as_bytes()).collect();
+    assert_eq!(read, sent, "once each, in the order sent");
+}
+
+/// Saro and Raya each commit an add in one epoch, and Saro closes before he hears hers. She
+/// finalizes one of the two while he is away. Back long after his own commit was due, he waits to
+/// hear what he missed before he finalizes, so a replay of it keeps him on her branch.
+#[test]
+fn a_member_back_with_a_commit_pending_does_not_fork() {
+    let mut h = TestHarness::<4>::new(|_, _| {});
+    let raya = [h.raya().account()];
+    let convo = h.saro().create_group_convo_v3(&raya, "", "").unwrap();
+    h.process_until(|h| h.raya().convo_count() == 1);
+
+    let (pax, mira) = ([h.pax().account()], [h.mira().account()]);
+    h.raya().group_add_participants(&convo, &mira).unwrap();
+    h.saro().group_add_participants(&convo, &pax).unwrap();
+    h.close(SARO);
+    let_time_pass(&mut h);
+    assert_eq!(member_count(&mut h, RAYA, &convo), 3);
+    h.raya().send_content(&convo, b"who is in?").unwrap();
+    h.restart(SARO);
+
+    h.process(Duration::from_secs(30));
+    assert_eq!(member_count(&mut h, SARO, &convo), 2, "not final yet");
+    replay(&mut h, SARO, 0..10_000);
+    h.process_until_within("saro is up to date", Duration::from_secs(5), |h| {
+        h.saro().check(&convo, b"who is in?")
+    });
+    assert_eq!(
+        h.saro().group_signers(&convo).unwrap(),
+        h.raya().group_signers(&convo).unwrap()
+    );
+    saro_and_raya_hear_each_other(&mut h, &convo);
+}
+
+/// Raya closes for an hour holding m2 back until m1 arrives. She still has it when it does.
+#[test]
+fn a_message_held_back_at_the_close_is_read_once_the_one_before_it_arrives() {
+    let mut h = TestHarness::<2>::new(|_, _| {});
+    let raya = [h.raya().account()];
+    let convo = h.saro().create_group_convo_v3(&raya, "", "").unwrap();
+    h.process_until(|h| h.raya().convo_count() == 1);
+
+    h.saro().send_content(&convo, b"m1").unwrap();
+    h.raya().drop_pending_payloads();
+    h.saro().send_content(&convo, b"m2").unwrap();
+    h.process(Duration::ZERO);
+    h.close(RAYA);
+    h.close(SARO);
+    for _ in 0..60 {
+        h.process(Duration::from_mins(1));
+    }
+    h.restart(RAYA);
+    h.process(Duration::from_secs(5));
+    assert!(h.raya().received_messages().is_empty());
+
+    // One by one, as m2 would come again after m1.
+    let mut ids = 0..1_000;
+    while !h.raya().check(&convo, b"m1") {
+        let id = ids.next().expect("m1 among the first payloads");
+        replay(&mut h, RAYA, id..id + 1);
+    }
+    assert!(h.raya().check(&convo, b"m2"));
+}
+
+/// A conversation whose stored state can't be read, as after a change of its format, is listed but
+/// not loaded, and the others still are.
+#[test]
+fn an_unreadable_conversation_does_not_take_the_others_down() {
+    let mut h = TestHarness::<2>::new(|_, _| {});
+    let raya = [h.raya().account()];
+    let broken = h.saro().create_group_convo_v3(&raya, "", "").unwrap();
+    let convo = h.saro().create_group_convo_v3(&raya, "", "").unwrap();
+    h.process_until(|h| h.raya().convo_count() == 2);
+
+    let tx = KvTransaction::begin(h.saro().store()).unwrap();
+    tx.scope(Namespace::new("GroupV3"), &broken)
+        .put(b"state", b"{}")
+        .unwrap();
+    tx.commit().unwrap();
+    h.restart(SARO);
+
+    assert_eq!(h.saro().list_all_conversations().unwrap().len(), 2);
+    assert!(!h.saro().can_send(&broken));
+    saro_and_raya_hear_each_other(&mut h, &convo);
+}
+
+/// What a fork leaves a member with outlives a restart: its status, and the branch it can ask.
+#[test]
+fn a_forked_member_still_needs_repair_after_a_restart() {
+    let mut h = TestHarness::<4>::new(|_, _| {});
+    let raya = [h.raya().account()];
+    let convo = h.saro().create_group_convo_v3(&raya, "", "").unwrap();
+    h.process_until(|h| h.raya().convo_count() == 1);
+
+    // Saro and Raya each add Pax without hearing the other's commit, and Pax joins Saro's branch.
+    let pax = [h.pax().account()];
+    for i in [SARO, RAYA] {
+        h.client_mut(i)
+            .ds()
+            .reject_publishes(|e| libchat::test_support::group_v3_wire::is_commit(&e.data));
+    }
+    h.tolerate_inbound_errors();
+    h.saro().group_add_participants(&convo, &pax).unwrap();
+    h.raya().group_add_participants(&convo, &pax).unwrap();
+    for _ in 0..125 {
+        h.process(Duration::from_secs(1));
+    }
+    for i in [SARO, RAYA] {
+        h.client_mut(i).ds().accept_all_publishes();
+    }
+    for i in 0..3 {
+        h.client_mut(i).send_content(&convo, b"hello").unwrap();
+    }
+    h.process(Duration::from_secs(5));
+    let forked = ConvoStatus::NeedsRepair;
+    assert_eq!(h.raya().convo_status(&convo).unwrap(), forked);
+
+    h.restart(RAYA);
+    h.tolerate_inbound_errors();
+    assert_eq!(h.raya().convo_status(&convo).unwrap(), forked);
+
+    assert_eq!(h.raya().group_request_readd(&convo).unwrap(), 1);
+    for _ in 0..125 {
+        h.process(Duration::from_secs(1));
+    }
+    saro_and_raya_hear_each_other(&mut h, &convo);
+    let healthy = ConvoStatus::Healthy;
+    assert_eq!(h.raya().convo_status(&convo).unwrap(), healthy);
+}
+
+/// Only two people under a DirectV2's name join as a direct conversation.
+#[test]
+fn a_direct_v2_invite_starts_a_direct_conversation() {
+    let mut h = TestHarness::<3>::new(|_, _| {});
+    let (raya, pax) = (h.raya().account(), h.pax().account());
+    let class_heard = |h: &TestHarness<3>, convo: &str| {
+        h.observed_outcomes
+            .iter()
+            .find_map(|observed| match observed.outcome() {
+                PayloadOutcome::Inbox(inbox) if inbox.new_conversation.convo_id == convo => {
+                    Some(inbox.new_conversation.class)
+                }
+                _ => None,
+            })
+    };
+
+    let direct = h.saro().create_direct_convo_v2(raya.clone()).unwrap();
+    let pair = [raya.clone()];
+    let group = h.saro().create_group_convo_v3(&pair, "Us", "").unwrap();
+    let trio = [raya, pax];
+    let three = h.saro().create_group_convo_v3(&trio, "DM", "").unwrap();
+    h.process_until(|h| h.raya().convo_count() == 3);
+
+    assert_eq!(class_heard(&h, &direct), Some(ConversationClass::Dm));
+    assert_eq!(class_heard(&h, &group), Some(ConversationClass::Group));
+    assert_eq!(class_heard(&h, &three), Some(ConversationClass::Group));
+}

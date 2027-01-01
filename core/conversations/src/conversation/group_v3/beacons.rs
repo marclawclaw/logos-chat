@@ -9,10 +9,10 @@ use std::time::Duration;
 use blake2::digest::consts::U32;
 use blake2::{Blake2b, Digest};
 use openmls::group::MlsGroup;
-use openmls_traits::OpenMlsProvider as _;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::types::HpkePrivateKey;
 use prost::bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 use super::external::{self, Admitted, Branch, EpochBeacon};
@@ -97,7 +97,7 @@ impl Beacons {
             warn!(convo = convo_id, error = %e, "no beacon this epoch");
         }
 
-        let crypto = cx.mls_provider.crypto();
+        let crypto = &cx.crypto;
         let keys: Vec<_> = group.members().map(|m| m.signature_key).collect();
         for bytes in std::mem::take(&mut self.ahead) {
             if let Some(external::Inbound::Beacon(beacon)) = external::admit_frame(&bytes) {
@@ -112,7 +112,7 @@ impl Beacons {
         group: &MlsGroup,
         convo_id: &str,
     ) -> Result<(), external::ExternalError> {
-        let keys = external::derive_external_keys(group, &cx.mls_provider)?;
+        let keys = external::derive_external_keys(group, &cx.crypto)?;
         let mut beacon = external::beacon_for_epoch(group, keys.public.into());
         self.hold(beacon.epoch, &beacon.epoch_id, keys.private);
         beacon.signature = external::sign_beacon(&beacon, convo_id, &cx.mls_identity)?;
@@ -524,6 +524,78 @@ impl BeaconStore {
     }
 }
 
+/// What [`Beacons`] keeps across a restart: the signatures it verified, the states we were in
+/// and the frames held for the next epoch. Our key and our beacon are made again from the group.
+#[derive(Serialize, Deserialize)]
+pub(super) struct StoredBeacons {
+    vouches: Vec<StoredVouch>,
+    states: VecDeque<(u64, String)>,
+    ahead: VecDeque<Vec<u8>>,
+}
+
+/// One signer's verified signature on one beacon.
+#[derive(Serialize, Deserialize)]
+struct StoredVouch {
+    epoch: u64,
+    epoch_id: String,
+    external_hpke_pub: Vec<u8>,
+    signer: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl Beacons {
+    pub(super) fn stored(&self) -> StoredBeacons {
+        let vouches = self
+            .store
+            .signers
+            .iter()
+            .flat_map(|(&epoch, at_epoch)| {
+                at_epoch.iter().flat_map(move |((epoch_id, key), by)| {
+                    by.iter().map(move |(signer, signature)| StoredVouch {
+                        epoch,
+                        epoch_id: epoch_id.clone(),
+                        external_hpke_pub: key.to_vec(),
+                        signer: signer.clone(),
+                        signature: signature.to_vec(),
+                    })
+                })
+            })
+            .collect();
+        StoredBeacons {
+            vouches,
+            states: self.states.clone(),
+            ahead: self.ahead.clone(),
+        }
+    }
+
+    /// Resumes what [`Self::stored`] kept, and makes our beacon for `group`'s epoch again. The
+    /// beacon is due at once.
+    pub(super) fn restore<S: ExternalServices>(
+        cx: &ServiceContext<S>,
+        stored: StoredBeacons,
+        group: &MlsGroup,
+        convo_id: &str,
+    ) -> Self {
+        let mut signers: BTreeMap<u64, BTreeMap<(String, Bytes), Signatures>> = BTreeMap::new();
+        for vouch in stored.vouches {
+            signers
+                .entry(vouch.epoch)
+                .or_default()
+                .entry((vouch.epoch_id, vouch.external_hpke_pub.into()))
+                .or_default()
+                .insert(vouch.signer, vouch.signature.into());
+        }
+        let mut beacons = Self {
+            store: BeaconStore { signers },
+            states: stored.states,
+            ahead: stored.ahead,
+            ..Self::default()
+        };
+        beacons.enter_epoch(cx, group, convo_id);
+        beacons
+    }
+}
+
 #[cfg(test)]
 impl Beacons {
     /// As if `signer` had signed a verified beacon for `branch`.
@@ -556,6 +628,7 @@ mod tests {
         beacon, frame, id, leaf_key, provider, signed,
     };
     use crate::inbox_v2::MlsEphemeralPqProvider;
+    use openmls_traits::OpenMlsProvider as _;
 
     const NO_KEYS: [&[u8]; 0] = [];
 

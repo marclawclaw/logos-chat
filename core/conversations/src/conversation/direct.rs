@@ -3,6 +3,8 @@
 mod direct_v1;
 mod direct_v2;
 
+pub(crate) use direct_v2::DIRECT_NAME;
+
 // exports these types through conversation module
 pub mod convo_types {
     pub use super::direct_v1::DirectV1Convo;

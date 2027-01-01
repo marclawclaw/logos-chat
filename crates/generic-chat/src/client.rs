@@ -5,10 +5,9 @@ use std::thread::{self, JoinHandle};
 use components::{ThreadedWakeupService, WakeupEvent};
 use crossbeam_channel::{Receiver, Sender, select};
 use libchat::{
-    AuthService, ConversationId, ConversationStore, ConvoMetadata, ConvoOutcome, ConvoStatus, Core,
-    DeliveryAck, DeliveryInfo, DeliveryService, GroupV2Config, InboxOutcome, MessageId,
-    MissingMessage, Observation, ParticipantId, PayloadOutcome, PublishReceipt,
-    RegistrationService,
+    AuthService, ConversationId, ConvoMetadata, ConvoOutcome, ConvoStatus, Core, DeliveryAck,
+    DeliveryInfo, DeliveryService, GroupV2Config, InboxOutcome, KvStore, MessageId, MissingMessage,
+    Observation, ParticipantId, PayloadOutcome, PublishReceipt, RegistrationService,
 };
 use logos_account::AccountAddr;
 use parking_lot::Mutex;
@@ -90,7 +89,7 @@ where
     T: Transport + Send + 'static,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send + 'static,
+    S: KvStore + Send + 'static,
 {
     /// `parking_lot::Mutex` for its eventual fairness: an inbound burst can't
     /// starve caller operations of the lock.
@@ -108,7 +107,7 @@ where
     T: Transport + Send + 'static,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send + 'static,
+    S: KvStore + Send + 'static,
 {
     pub fn new(
         installation: Installation,
@@ -126,7 +125,16 @@ where
         let wakeup_service = ThreadedWakeupService::new(wakeup_tx);
         let account = installation.account().to_string();
         let mut core =
-            Core::new_with_name(installation, auth, transport, reg, wakeup_service, storage)?;
+            Core::new_from_store(installation, auth, transport, reg, wakeup_service, storage)?;
+        let has_earlier_key_package = core.has_key_package()?;
+        if let Err(e) = core.register_keypackage() {
+            if !has_earlier_key_package {
+                return Err(e.into());
+            }
+            // So that a client reopens while its registry is out of reach. Peers can still invite
+            // it with the key package an earlier run registered.
+            tracing::warn!(error = %e, "could not register a new key package");
+        }
         if let Some(config) = group_v2 {
             core.set_group_v2_config(config);
         }
@@ -185,6 +193,18 @@ where
         self.core.lock().signer_key().to_string()
     }
 
+    /// Every delivery address this client is subscribed to, sorted: its inbox, where invites come,
+    /// and one for each conversation.
+    ///
+    /// The transport hears only what is published from here on. To read what was published while
+    /// the client was closed, query a store for these addresses and hand each payload to the
+    /// inbound stream. A repeated message is ignored, and a repeated invite only reported as an
+    /// [`Event::InboundError`]. A new invite adds its conversation's address,
+    /// so ask again after [`Event::ConversationStarted`].
+    pub fn delivery_addresses(&self) -> Vec<String> {
+        self.core.lock().delivery_addresses()
+    }
+
     // Creates a conversation between two Accounts.
     pub fn create_direct_conversation(
         &mut self,
@@ -195,6 +215,26 @@ where
         self.core
             .lock()
             .create_direct_convo(account)
+            .map_err(Into::into)
+    }
+
+    /// [`Self::create_direct_conversation`] for a DirectV2 conversation. Unlike the default, whose
+    /// messages are only acked when the peer writes back, it reports [`Event::MessageDelivered`],
+    /// resends what the peer missed and fetches what we did.
+    ///
+    /// The invite is a GroupV3 one, so a peer whose client has no GroupV3, or one from before its
+    /// headers were encrypted, never sees the conversation or can't read it. A peer that does join
+    /// gets [`Event::ConversationStarted`] with [`ConversationClass::Dm`](crate::ConversationClass),
+    /// and its [`Self::convo_type`] says `GroupV3`.
+    pub fn create_direct_conversation_v2(
+        &mut self,
+        account: AccountAddressRef,
+    ) -> Result<ConversationId, ClientError> {
+        let account = account_id(&parse_account(account)?);
+
+        self.core
+            .lock()
+            .create_direct_convo_v2(account)
             .map_err(Into::into)
     }
 
@@ -419,7 +459,7 @@ where
     T: Transport + Send + 'static,
     R: RegistrationService + Clone + Send + 'static,
     A: AuthService + Send + 'static,
-    S: ConversationStore + Send + 'static,
+    S: KvStore + Send + 'static,
 {
     fn drop(&mut self) {
         // Dropping the sender disconnects the worker's shutdown channel, waking
@@ -434,7 +474,7 @@ where
 /// Background loop: block until an inbound payload or shutdown arrives, drive
 /// the core on each payload, and forward events. No polling — `select!` parks
 /// the thread until one of the channels is ready.
-fn worker_loop<T, R, A, S: ConversationStore + 'static>(
+fn worker_loop<T, R, A, S: KvStore + 'static>(
     core: Arc<Mutex<ClientCore<T, R, A, S>>>,
     inbound: Receiver<InboundPayload>,
     mut delivery_reports: Receiver<DeliveryReport>,
