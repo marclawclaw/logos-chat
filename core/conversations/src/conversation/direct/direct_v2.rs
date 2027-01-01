@@ -12,6 +12,10 @@ use crate::{
 
 type DelegateGroup = GroupV3Convo;
 
+/// The group name that marks a direct conversation to the one it invites, whose invite is the same
+/// as a group's.
+pub(crate) const DIRECT_NAME: &str = "DM";
+
 /// A Conversation between two participants.
 #[derive(Debug)]
 pub struct DirectV2Convo {
@@ -24,7 +28,7 @@ impl DirectV2Convo {
         cx: &mut ConvoContext<'_, S>,
         signers: &[SignerKey],
     ) -> Result<Self, ChatError> {
-        let inner_group = DelegateGroup::new(cx, "DM", "", signers)?;
+        let inner_group = DelegateGroup::new(cx, DIRECT_NAME, "", signers)?;
         Ok(Self { inner_group })
     }
 

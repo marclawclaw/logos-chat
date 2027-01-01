@@ -259,9 +259,14 @@ impl InboxV2 {
                     cx = cx.recording(GroupV3Convo::TYPE_NAME);
                 }
                 let convo = GroupV3Convo::new_from_welcome(&mut cx, processed, start, replaces)?;
+                let class = if convo.is_direct() {
+                    ConversationClass::Dm
+                } else {
+                    ConversationClass::Group
+                };
                 Ok(Some(Joined {
                     convo: Box::new(convo),
-                    class: ConversationClass::Group,
+                    class,
                     namespace,
                     replaces,
                 }))

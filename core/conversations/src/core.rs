@@ -574,8 +574,12 @@ impl<'a, S: ExternalServices + 'static> Core<S> {
             let convo_id = convo.id().to_string();
             // Cache convos created by InboxV2
             let convo = match class {
-                ConversationClass::Dm => ConvoTypeOwned::Direct(convo),
-                ConversationClass::Group => ConvoTypeOwned::Group(convo),
+                // A direct conversation made as a DirectV2 is a GroupV3 to the one invited, which
+                // is how the store lists it and how a restart loads it.
+                ConversationClass::Dm if convo.type_name() != GroupV3Convo::TYPE_NAME => {
+                    ConvoTypeOwned::Direct(convo)
+                }
+                ConversationClass::Dm | ConversationClass::Group => ConvoTypeOwned::Group(convo),
             };
             // A re-add we asked for: the same conversation, rejoined.
             if replaces {

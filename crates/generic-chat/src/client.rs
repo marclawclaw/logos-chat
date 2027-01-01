@@ -218,6 +218,26 @@ where
             .map_err(Into::into)
     }
 
+    /// [`Self::create_direct_conversation`] for a DirectV2 conversation. Unlike the default, whose
+    /// messages are only acked when the peer writes back, it reports [`Event::MessageDelivered`],
+    /// resends what the peer missed and fetches what we did.
+    ///
+    /// The invite is a GroupV3 one, so a peer whose client has no GroupV3, or one from before its
+    /// headers were encrypted, never sees the conversation or can't read it. A peer that does join
+    /// gets [`Event::ConversationStarted`] with [`ConversationClass::Dm`](crate::ConversationClass),
+    /// and its [`Self::convo_type`] says `GroupV3`.
+    pub fn create_direct_conversation_v2(
+        &mut self,
+        account: AccountAddressRef,
+    ) -> Result<ConversationId, ClientError> {
+        let account = account_id(&parse_account(account)?);
+
+        self.core
+            .lock()
+            .create_direct_convo_v2(account)
+            .map_err(Into::into)
+    }
+
     /// Create a GroupV3 conversation with every installation of the given
     /// accounts. The core resolves each account to its signers through the
     /// auth service; the

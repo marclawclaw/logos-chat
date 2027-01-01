@@ -27,8 +27,8 @@ mod state_store;
 mod sync_state;
 mod trace;
 
-use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -45,6 +45,7 @@ use tracing::field::{Empty, display};
 use tracing::{Span, debug, info, instrument, warn};
 
 use crate::AddressedEnvelope;
+use crate::conversation::direct::DIRECT_NAME;
 use crate::conversation::group_v3::state::Gv3States;
 use crate::conversation::mls_groups::{self, create_group, group_join_config};
 use crate::conversation::mls_storage::{KeyPackages, MlsAdapter};
@@ -232,6 +233,19 @@ impl GroupV3Convo {
         cx: &mut ServiceContext<S>,
     ) -> Result<(), ChatError> {
         self.data.init(cx)
+    }
+
+    /// Whether the group is what a DirectV2 invites its peer to: two participants under
+    /// [`DIRECT_NAME`]. Only a display hint, as any group of two can take that name.
+    pub(crate) fn is_direct(&self) -> bool {
+        let group = &self.data.mls_group;
+        let is_named = mls_groups::metadata(group)
+            .is_some_and(|meta| meta.name == DIRECT_NAME && meta.desc.is_empty());
+        let participants = mls_groups::signers(group).map(|signers| {
+            let ids = signers.into_iter().map(|signer| signer.participant_id);
+            ids.collect::<HashSet<_>>().len()
+        });
+        is_named && matches!(participants, Ok(2))
     }
 
     /// Writes what the group keeps outside OpenMLS into its scope. Every transaction ends with it,
