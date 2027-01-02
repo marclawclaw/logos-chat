@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use openmls::group::MlsGroup;
-use sds::{Channel, Config, Event, LossReason, PendingSend, SDSRecord, StartPoint};
+use sds::{
+    Channel, ChannelState, Config, Event, Header, InMemoryStorage, LossReason, PendingSend,
+    SDSRecord, StartPoint, Storage as _,
+};
 use tracing::{debug, warn};
 
 use crate::conversation::ConversationId;
@@ -43,7 +46,7 @@ pub(super) struct SdsChannel {
     convo_id: ConversationId,
     keys: ReliabilityKeys,
     /// Each of our messages that may still be sent again, by SDS or by the app. Dropped once SDS
-    /// reports it acknowledged, or once the epoch it was sent in ends after SDS gave up on it.
+    /// reports it acknowledged, or somebody confirms it after SDS gave up on it.
     sent: HashMap<String, SentMessage>,
 }
 
@@ -59,7 +62,8 @@ pub(super) struct SentMessage {
     pub(super) given_up_ms: Option<u64>,
 }
 
-/// Messages kept after SDS gave up on them, for the app to send again.
+/// Messages kept after SDS gave up on them, for the app to send again and for whoever was away to
+/// confirm.
 const MAX_GIVEN_UP: usize = 64;
 
 /// What a receive or a tick changed, for GroupV3 to act on.
@@ -144,14 +148,12 @@ impl SdsChannel {
         sds_store::store_sent(kv, &self.sent)
     }
 
-    /// Moves the reliability keys to `group`'s epoch, whose members no longer read what was sent
-    /// before. Call once per merged commit.
+    /// Moves the reliability keys to `group`'s epoch. Call once per merged commit.
     pub(super) fn advance_keys<S: ExternalServices>(
         &mut self,
         cx: &ServiceContext<S>,
         group: &MlsGroup,
     ) {
-        self.sent.retain(|_, sent| sent.given_up_ms.is_none());
         if let Err(e) = self.keys.advance(group, &cx.crypto) {
             warn!(convo = %self.convo_id, error = %e, "failed to advance the sds reliability keys");
         }
@@ -232,20 +234,24 @@ impl SdsChannel {
         ))
     }
 
-    /// Has SDS resend `record`, which it gave up on. SDS takes one back only with its whole state.
+    /// Has SDS resend `record`, which it gave up on.
     fn track_again<S: ExternalServices>(
         &mut self,
         cx: &ServiceContext<S>,
         record: SDSRecord,
     ) -> Result<(), ChatError> {
+        let send = pending_send(record, now_ms(cx));
+        self.change_pending_sends(cx, |pending| pending.push(send))
+    }
+
+    /// Changes what SDS resends, which it takes only with its whole state.
+    fn change_pending_sends<S: ExternalServices>(
+        &mut self,
+        cx: &ServiceContext<S>,
+        change: impl FnOnce(&mut Vec<PendingSend>),
+    ) -> Result<(), ChatError> {
         let mut state = self.channel.state();
-        state.pending_sends.push(PendingSend {
-            message_id: record.header.message_id.clone(),
-            record,
-            last_sent_ms: now_ms(cx),
-            resend_count: 0,
-            bloom_ackers: HashSet::new(),
-        });
+        change(&mut state.pending_sends);
         let log = std::mem::take(self.channel.storage_mut());
         let config = Self::config(cx, &self.convo_id, self.start.clone());
         self.channel = Channel::restore(config, log, state).map_err(ChatError::generic)?;
@@ -302,7 +308,8 @@ impl SdsChannel {
             warn!(convo = %self.convo_id, "dropping a record whose content does not match its id");
             return Ok(output);
         }
-        if siblings.contains(&record.header.sender_id) {
+        let from_sibling = siblings.contains(&record.header.sender_id);
+        if from_sibling {
             record.header.bloom_filter = None;
             let history = &mut record.header.causal_history;
             history.retain(|entry| !self.sent.contains_key(&entry.message_id));
@@ -323,6 +330,7 @@ impl SdsChannel {
         let lamport_timestamp = record.header.lamport_timestamp.unwrap_or_default();
 
         let retrieval_hint = delivery_info.and_then(|info| self.kept_hint(&info.delivery_msg_id));
+        let header = (!from_sibling && !self.sent.is_empty()).then(|| record.header.clone());
         match self.channel.receive(record, retrieval_hint, now_ms(cx)) {
             Ok(events) => {
                 output.arrived = arriving.map(|received| TimestampedPayload {
@@ -330,6 +338,11 @@ impl SdsChannel {
                     lamport_timestamp,
                 });
                 self.handle_events(cx, events, &mut output);
+                if let Some(header) = header {
+                    let confirmed = self.confirmed(cx, header)?;
+                    let confirmed = confirmed.into_iter().map(Observation::Delivered);
+                    output.observations.extend(confirmed);
+                }
             }
             // A peer's record SDS refuses is dropped, like a released message that fails.
             Err(e) => {
@@ -340,6 +353,74 @@ impl SdsChannel {
             }
         }
         Ok(output)
+    }
+
+    /// Our messages that a peer's `header` shows it has, though SDS doesn't count them as
+    /// acknowledged. Each is returned once, and is not sent again.
+    ///
+    /// There are two kinds. SDS forgets a message that nobody acknowledged in its last resend, so
+    /// that a peer who was away for longer confirms it in vain. And a history names only the last
+    /// few messages, while the filter that covers the rest counts for SDS only once two peers sent
+    /// it. Here one is enough, if the same peer names a later message of ours: it waited for the
+    /// earlier ones before it took that.
+    fn confirmed<S: ExternalServices>(
+        &mut self,
+        cx: &ServiceContext<S>,
+        header: Header,
+    ) -> Result<Vec<String>, ChatError> {
+        let own = cx.mls_identity.signer_key().to_string();
+        let log = self.channel.storage_mut();
+        let named: HashSet<&str> = header
+            .causal_history
+            .iter()
+            .map(|entry| entry.message_id.as_str())
+            .collect();
+        let Some(latest) = named
+            .iter()
+            .filter_map(|id| log.get(id))
+            .filter(|entry| entry.sender_id == own)
+            .map(|entry| entry.lamport_timestamp)
+            .max()
+        else {
+            return Ok(Vec::new());
+        };
+        let earlier: Vec<String> = self
+            .sent
+            .iter()
+            .filter(|(_, sent)| sent.is_content)
+            .filter_map(|(id, _)| log.get(id))
+            .filter(|entry| entry.lamport_timestamp <= latest)
+            .map(|entry| entry.message_id)
+            .collect();
+        if earlier.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut confirmed: Vec<String> = earlier
+            .iter()
+            .filter(|id| named.contains(id.as_str()))
+            .cloned()
+            .collect();
+        confirmed.extend(in_filter(
+            Self::config(cx, &self.convo_id, None),
+            &header,
+            earlier
+                .into_iter()
+                .filter(|id| !named.contains(id.as_str())),
+        )?);
+        if confirmed.is_empty() {
+            return Ok(confirmed);
+        }
+        self.sent.retain(|id, _| !confirmed.contains(id));
+        let pending = self.channel.state().pending_sends;
+        if pending
+            .iter()
+            .any(|send| confirmed.contains(&send.message_id))
+        {
+            self.change_pending_sends(cx, |pending| {
+                pending.retain(|send| !confirmed.contains(&send.message_id));
+            })?;
+        }
+        Ok(confirmed)
     }
 
     pub(super) fn tick<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) -> SdsOutput {
@@ -591,6 +672,55 @@ impl SdsChannel {
         }
         Some(hint.to_vec())
     }
+}
+
+/// `record` as SDS keeps what it just sent.
+fn pending_send(record: SDSRecord, now_ms: u64) -> PendingSend {
+    PendingSend {
+        message_id: record.header.message_id.clone(),
+        record,
+        last_sent_ms: now_ms,
+        resend_count: 0,
+        bloom_ackers: HashSet::new(),
+    }
+}
+
+/// Those of `ids` that the filter in `header` holds. SDS reads a filter only for a channel that
+/// waits for them, so it gets one that does, and that one peer's filter satisfies.
+fn in_filter(
+    mut config: Config,
+    header: &Header,
+    ids: impl Iterator<Item = String>,
+) -> Result<Vec<String>, ChatError> {
+    config.bloom_acks_required = 1;
+    let waiting = |message_id| SDSRecord {
+        header: Header {
+            message_id,
+            ..Default::default()
+        },
+        content: None,
+    };
+    let state = ChannelState {
+        pending_sends: ids.map(|id| pending_send(waiting(id), 0)).collect(),
+        lamport_timestamp: 0,
+        bloom_filter_ids: Vec::new(),
+        pending_deliveries: Vec::new(),
+    };
+    let mut channel =
+        Channel::restore(config, InMemoryStorage::default(), state).map_err(ChatError::generic)?;
+    let sync = SDSRecord {
+        header: Header {
+            causal_history: Vec::new(),
+            ..header.clone()
+        },
+        content: None,
+    };
+    let events = channel.receive(sync, None, 0).map_err(ChatError::generic)?;
+    let held = events.into_iter().filter_map(|event| match event {
+        Event::MessageAcknowledged { message_id } => Some(message_id),
+        _ => None,
+    });
+    Ok(held.collect())
 }
 
 fn now_ms<S: ExternalServices>(cx: &ServiceContext<S>) -> u64 {

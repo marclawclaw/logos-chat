@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use integration_tests_core::TestHarness;
 use libchat::{ConversationClass, DeliveryMsgId, DeliveryService, KvTransaction, Namespace};
-use libchat::{ConvoStatus, PayloadOutcome};
+use libchat::{ConversationId, ConvoStatus, Observation, PayloadOutcome};
 
 const SARO: usize = 0;
 const RAYA: usize = 1;
@@ -241,4 +241,114 @@ fn a_direct_v2_invite_starts_a_direct_conversation() {
     assert_eq!(class_heard(&h, &direct), Some(ConversationClass::Dm));
     assert_eq!(class_heard(&h, &group), Some(ConversationClass::Group));
     assert_eq!(class_heard(&h, &three), Some(ConversationClass::Group));
+}
+
+/// How Saro opens the conversation under test with Raya.
+type Create = fn(&mut TestHarness<2>) -> ConversationId;
+
+fn group(h: &mut TestHarness<2>) -> ConversationId {
+    let raya = [h.raya().account()];
+    h.saro().create_group_convo_v3(&raya, "", "").unwrap()
+}
+
+fn direct_v1(h: &mut TestHarness<2>) -> ConversationId {
+    let raya = h.raya().account();
+    h.saro().create_direct_convo_v1(raya).unwrap()
+}
+
+fn direct_v2(h: &mut TestHarness<2>) -> ConversationId {
+    let raya = h.raya().account();
+    h.saro().create_direct_convo_v2(raya).unwrap()
+}
+
+/// How often Saro was told that each of `ids` was delivered.
+fn times_delivered(h: &mut TestHarness<2>, ids: &[String]) -> Vec<usize> {
+    let acks = h.saro().take_acks();
+    let count = |id: &String| {
+        let observed = h.observed_outcomes.iter().filter(|seen| {
+            let PayloadOutcome::Convo(outcome) = seen.outcome() else {
+                return false;
+            };
+            let mut observations = outcome.observations.iter();
+            observations.any(|o| matches!(o, Observation::Delivered(it) if it == id))
+        });
+        observed.count() + acks.iter().filter(|ack| ack.message_id == *id).count()
+    };
+    ids.iter().map(count).collect()
+}
+
+/// Raya reads `count` messages of Saro's and dies before she confirms any. She is back after
+/// `away`, and answers if `answers`. He may restart too, and still learns once that she has each.
+fn what_was_read_before_a_crash_is_confirmed(
+    create: Create,
+    count: usize,
+    away: Duration,
+    answers: bool,
+) {
+    let mut h = TestHarness::<2>::new(|_, _| {});
+    let convo = create(&mut h);
+    h.process_until(|h| h.raya().convo_count() == 1);
+    h.process(Duration::ZERO);
+
+    let ids: Vec<String> = (0..count)
+        .map(|i| {
+            let text = format!("message {i}");
+            h.saro().send_content(&convo, text.as_bytes()).unwrap()
+        })
+        .collect();
+    h.process(Duration::ZERO);
+    assert_eq!(h.raya().received_messages().len(), count);
+    assert_eq!(times_delivered(&mut h, &ids), vec![0; count]);
+
+    h.close(RAYA);
+    for _ in 0..away.as_secs() {
+        h.process(Duration::from_secs(1));
+    }
+    h.restart(SARO);
+    h.restart(RAYA);
+    if answers {
+        h.raya().send_content(&convo, b"back").unwrap();
+        h.process(Duration::ZERO);
+    } else {
+        for _ in 0..120 {
+            h.process(Duration::from_secs(1));
+        }
+    }
+    assert_eq!(times_delivered(&mut h, &ids), vec![1; count]);
+}
+
+const SOON: Duration = Duration::from_secs(5);
+/// SDS has given up on a message by then.
+const LATE: Duration = Duration::from_mins(20);
+
+#[test]
+fn what_was_read_in_a_group_before_a_crash_is_confirmed() {
+    for away in [SOON, LATE] {
+        what_was_read_before_a_crash_is_confirmed(group, 2, away, false);
+        what_was_read_before_a_crash_is_confirmed(group, 2, away, true);
+    }
+}
+
+#[test]
+fn what_was_read_in_a_direct_v2_before_a_crash_is_confirmed() {
+    for away in [SOON, LATE] {
+        what_was_read_before_a_crash_is_confirmed(direct_v2, 2, away, false);
+        what_was_read_before_a_crash_is_confirmed(direct_v2, 2, away, true);
+    }
+}
+
+/// DirectV1 confirms with what a member writes only.
+#[test]
+fn what_was_read_in_a_direct_v1_before_a_crash_is_confirmed_by_an_answer() {
+    for away in [SOON, LATE] {
+        what_was_read_before_a_crash_is_confirmed(direct_v1, 2, away, true);
+    }
+}
+
+/// More than one history names.
+#[test]
+fn a_burst_read_before_a_crash_is_confirmed() {
+    for away in [SOON, LATE] {
+        what_was_read_before_a_crash_is_confirmed(group, 25, away, false);
+    }
 }
