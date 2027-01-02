@@ -352,3 +352,27 @@ fn a_burst_read_before_a_crash_is_confirmed() {
         what_was_read_before_a_crash_is_confirmed(group, 25, away, false);
     }
 }
+
+/// Saro writes on and on, and sends again what nobody confirmed, so the chat is never quiet.
+#[test]
+fn what_is_read_in_a_busy_chat_is_confirmed_before_it_goes_quiet() {
+    for create in [group as Create, direct_v2] {
+        let mut h = TestHarness::<2>::new(|_, _| {});
+        let convo = create(&mut h);
+        h.process_until(|h| h.raya().convo_count() == 1);
+        h.process(Duration::ZERO);
+        let ids: Vec<String> = (0..50)
+            .map(|i| {
+                let text = format!("message {i}");
+                let id = h.saro().send_content(&convo, text.as_bytes()).unwrap();
+                for _ in 0..4 {
+                    h.process(Duration::from_secs(1));
+                }
+                id
+            })
+            .collect();
+        let told = times_delivered(&mut h, &ids);
+        // SDS sends one again after a minute.
+        assert_eq!(told[..30], [1; 30], "{told:?}");
+    }
+}
