@@ -22,8 +22,8 @@
 //! and neither does one that speaks after our message has dropped out of its
 //! [`CAUSAL_HISTORY_LEN`]-entry frontier.
 //!
-//! State is in-memory and session-scoped, matching the crate's current
-//! in-memory MLS state.
+//! State is in memory. A GroupV1 or DirectV1 stores what it needs to go on after a
+//! restart: the clock, the frontier, and which of our messages nobody acknowledged.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -162,6 +162,36 @@ impl CausalHistoryStore {
         let mut inner = self.inner.borrow_mut();
         let state = inner.convos.entry(conversation_id.to_owned()).or_default();
         state.lamport_clock = state.lamport_clock.max(clock);
+    }
+
+    /// The signer and id of each message the next one sent will name, oldest first. The
+    /// conversation stores them: a message names what its author received before, and that is how
+    /// the peers learn that it arrived, also when the author restarted in between.
+    pub(crate) fn frontier(&self, conversation_id: &str) -> Vec<(String, String)> {
+        let inner = self.inner.borrow();
+        let frontiers = inner.convos.get(conversation_id).map(|s| &s.frontiers);
+        let frontiers = frontiers.into_iter().flatten();
+        frontiers
+            .map(|f| (f.sender.to_string(), f.message_id.clone()))
+            .collect()
+    }
+
+    /// Goes on from a stored [`Self::frontier`], and with `own`, the messages of ours that nobody
+    /// acknowledged yet.
+    pub(crate) fn resume_history(
+        &self,
+        conversation_id: &str,
+        frontier: Vec<(String, String)>,
+        own: impl IntoIterator<Item = String>,
+    ) {
+        let mut inner = self.inner.borrow_mut();
+        let state = inner.convos.entry(conversation_id.to_owned()).or_default();
+        for (sender, message_id) in frontier {
+            if let Ok(sender) = SignerKey::try_from(sender.as_str()) {
+                state.record_seen(Frontier::new(sender, message_id));
+            }
+        }
+        state.own.extend(own);
     }
 
     /// Build the reliability envelope for an outbound message: advance the

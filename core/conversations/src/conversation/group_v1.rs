@@ -42,6 +42,8 @@ use crate::{
 const SENT_KEY: &[u8] = b"sent";
 /// Where the conversation's Lamport clock is kept in its scope.
 const CLOCK_KEY: &[u8] = b"clock";
+/// Where the messages that our next one names are kept in the conversation's scope.
+const FRONTIER_KEY: &[u8] = b"frontier";
 const OUTBOUND_HASH_CACHE_SIZE: usize = 25;
 // A message stays readable until one this many newer from its sender is
 // decrypted. Covers logos-delivery's reconnect backfill: up to 20 missed
@@ -185,6 +187,13 @@ impl GroupV1Convo {
                 let clock = i32::from_be_bytes(clock);
                 cx.services.causal.resume_clock(&convo.convo_id, clock);
             }
+            let frontier = match cx.kv.get(FRONTIER_KEY)? {
+                Some(bytes) => serde_json::from_slice(&bytes).map_err(ChatError::generic)?,
+                None => Vec::new(),
+            };
+            let own = convo.unacked.message_ids();
+            let causal = &cx.services.causal;
+            causal.resume_history(&convo.convo_id, frontier, own);
             Ok(convo)
         })
     }
@@ -372,7 +381,7 @@ impl GroupV1Convo {
             cx.services.mls_identity.signer_key(),
             content,
         );
-        self.store_clock(cx)?;
+        self.store_causal(cx)?;
         let wire = reliable.encode_to_vec();
 
         let mls_message_out = self
@@ -399,9 +408,12 @@ impl GroupV1Convo {
         Ok((reliable.message_id, envelope))
     }
 
-    fn store_clock<S: ExternalServices>(&self, cx: &TxContext<'_, S>) -> Result<(), ChatError> {
+    fn store_causal<S: ExternalServices>(&self, cx: &TxContext<'_, S>) -> Result<(), ChatError> {
         let clock = cx.services.causal.clock(&self.convo_id);
-        Ok(cx.kv.put(CLOCK_KEY, &clock.to_be_bytes())?)
+        cx.kv.put(CLOCK_KEY, &clock.to_be_bytes())?;
+        let frontier = cx.services.causal.frontier(&self.convo_id);
+        let frontier = serde_json::to_vec(&frontier).map_err(ChatError::generic)?;
+        Ok(cx.kv.put(FRONTIER_KEY, &frontier)?)
     }
 
     fn keep_sent(
@@ -629,7 +641,7 @@ impl<S: ExternalServices> Convo<S> for GroupV1Convo {
                     } else {
                         causal.on_receive(&self.convo_id, &reliable);
                     }
-                    self.store_clock(cx)?;
+                    self.store_causal(cx)?;
                     if let Some(leaf) = &sender {
                         let seen = reliable.causal_history.iter();
                         let seen = seen.map(|entry| entry.message_id.as_str());

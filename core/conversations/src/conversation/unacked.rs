@@ -85,6 +85,15 @@ impl Unacked {
         self.push(What::Message(message_id), envelope, receivers, now);
     }
 
+    /// The ids of the messages that somebody may still lack.
+    pub(super) fn message_ids(&self) -> Vec<String> {
+        let ids = self.0.iter().filter_map(|payload| match &payload.what {
+            What::Message(id) => Some(id.clone()),
+            What::Invitation => None,
+        });
+        ids.collect()
+    }
+
     fn push(
         &mut self,
         what: What,
