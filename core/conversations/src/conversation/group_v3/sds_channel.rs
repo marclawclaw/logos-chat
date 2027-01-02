@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use openmls::group::MlsGroup;
 use sds::{
-    Channel, ChannelState, Config, Event, Header, InMemoryStorage, LossReason, PendingSend,
-    SDSRecord, StartPoint, Storage as _,
+    Channel, ChannelState, Config, Event, Header, IgnoreReason, InMemoryStorage, LossReason,
+    PendingSend, SDSRecord, StartPoint, Storage as _,
 };
 use tracing::{debug, warn};
 
@@ -48,7 +48,22 @@ pub(super) struct SdsChannel {
     /// Each of our messages that may still be sent again, by SDS or by the app. Dropped once SDS
     /// reports it acknowledged, or somebody confirms it after SDS gave up on it.
     sent: HashMap<String, SentMessage>,
+    /// What we are to confirm, as its author sent it again.
+    unconfirmed: Option<Unconfirmed>,
 }
+
+/// SDS confirms what was received with the next message or sync, and it syncs only once the
+/// channel is quiet. An author who writes on, or sends again what nobody confirmed, keeps it from
+/// being quiet. So a copy is answered with a sync soon, unless another member is first.
+struct Unconfirmed {
+    /// The messages, each with its author.
+    messages: HashMap<String, String>,
+    due_ms: u64,
+}
+
+/// The longest wait before a copy is answered. Each member waits a random part of it, so that
+/// not all of a group answer.
+const CONFIRM_WITHIN_MS: u64 = 5_000;
 
 /// A message as first sent, so a resend keeps the key of the epoch it was sent in.
 #[derive(Clone, Debug, PartialEq)]
@@ -99,6 +114,7 @@ impl SdsChannel {
             convo_id: convo_id.to_owned(),
             keys,
             sent: HashMap::new(),
+            unconfirmed: None,
         })
     }
 
@@ -122,6 +138,7 @@ impl SdsChannel {
             convo_id: convo_id.to_owned(),
             keys: sds_store::load_keys(kv)?,
             sent: sds_store::load_sent(kv)?,
+            unconfirmed: None,
         })
     }
 
@@ -181,6 +198,8 @@ impl SdsChannel {
         let record = self
             .channel
             .send(packet.into_outgoing_message(), now_ms(cx))?;
+        // It names what we have, as a sync does.
+        self.unconfirmed = None;
         let start = StartPoint {
             message_id: record.header.message_id.clone(),
             // `Channel::send` always stamps the header.
@@ -330,13 +349,20 @@ impl SdsChannel {
         let lamport_timestamp = record.header.lamport_timestamp.unwrap_or_default();
 
         let retrieval_hint = delivery_info.and_then(|info| self.kept_hint(&info.delivery_msg_id));
+        if !from_sibling {
+            self.note_confirmed(&record.header);
+        }
         let header = (!from_sibling && !self.sent.is_empty()).then(|| record.header.clone());
+        let author = record.header.sender_id.clone();
         match self.channel.receive(record, retrieval_hint, now_ms(cx)) {
             Ok(events) => {
                 output.arrived = arriving.map(|received| TimestampedPayload {
                     received,
                     lamport_timestamp,
                 });
+                if !from_sibling {
+                    self.note_copies(&author, &events, now_ms(cx));
+                }
                 self.handle_events(cx, events, &mut output);
                 if let Some(header) = header {
                     let confirmed = self.confirmed(cx, header)?;
@@ -353,6 +379,45 @@ impl SdsChannel {
             }
         }
         Ok(output)
+    }
+
+    /// Remembers to confirm the copies among `events` of what `author` sent.
+    fn note_copies(&mut self, author: &str, events: &[Event], now_ms: u64) {
+        for event in events {
+            let Event::MessageIgnored {
+                message_id,
+                reason: IgnoreReason::Duplicate,
+            } = event
+            else {
+                continue;
+            };
+            let unconfirmed = self.unconfirmed.get_or_insert_with(|| Unconfirmed {
+                messages: HashMap::new(),
+                due_ms: now_ms + rand_0_10::random_range(0..=CONFIRM_WITHIN_MS),
+            });
+            unconfirmed
+                .messages
+                .insert(message_id.clone(), author.to_owned());
+        }
+    }
+
+    /// What another member than its author names needs no confirmation of ours.
+    fn note_confirmed(&mut self, header: &Header) {
+        let Some(unconfirmed) = &mut self.unconfirmed else {
+            return;
+        };
+        for entry in &header.causal_history {
+            if unconfirmed
+                .messages
+                .get(&entry.message_id)
+                .is_some_and(|author| *author != header.sender_id)
+            {
+                unconfirmed.messages.remove(&entry.message_id);
+            }
+        }
+        if unconfirmed.messages.is_empty() {
+            self.unconfirmed = None;
+        }
     }
 
     /// Our messages that a peer's `header` shows it has, though SDS doesn't count them as
@@ -424,7 +489,19 @@ impl SdsChannel {
     }
 
     pub(super) fn tick<S: ExternalServices>(&mut self, cx: &mut ServiceContext<S>) -> SdsOutput {
-        let events = self.tick_channel(now_ms(cx));
+        let now_ms = now_ms(cx);
+        if self
+            .unconfirmed
+            .as_ref()
+            .is_some_and(|u| u.due_ms <= now_ms)
+        {
+            // SDS syncs at the next tick once its state is restored.
+            match self.change_pending_sends(cx, |_| ()) {
+                Ok(()) => self.unconfirmed = None,
+                Err(e) => warn!(convo = %self.convo_id, error = %e, "failed to confirm a message"),
+            }
+        }
+        let events = self.tick_channel(now_ms);
         let mut output = SdsOutput::default();
         self.handle_events(cx, events, &mut output);
         output
